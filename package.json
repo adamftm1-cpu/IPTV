@@ -10,7 +10,8 @@
     "build": "npm run typecheck && electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "preview": "electron-vite preview",
-    "dist:win": "npm run build && electron-builder --win portable --x64"
+    "prepare:ffmpeg:win": "node scripts/install-windows-ffmpeg.js",
+    "dist:win": "npm run prepare:ffmpeg:win && npm run build && electron-builder --win portable --x64"
   },
   "dependencies": {
     "ffmpeg-static": "^5.3.0",
@@ -56,12 +57,13 @@
       "package.json"
     ],
     "portable": {
-      "artifactName": "IPTV-${version}-portable.${ext}"
+      "artifactName": "IPTV-1.5.${ext}"
     }
   },
   "allowScripts": {
     "electron@33.4.11": true,
     "esbuild@0.25.12": true,
-    "esbuild@0.21.5": true
+    "esbuild@0.21.5": true,
+    "ffmpeg-static@5.3.0": true
   }
 }

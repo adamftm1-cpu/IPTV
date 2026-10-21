@@ -42,4 +42,4 @@ This runs TypeScript checks and creates production bundles in `out/`.
 npm run dist:win
 ```
 
-When packaging finishes, the portable app is `release/IPTV-0.1.0-portable.exe`. Copy that file to your Desktop and double-click it to launch IPTV. It does not install the app or create a shortcut; app data is stored in your Windows user profile. Existing Signal Desktop credentials and local settings continue to use their original data folder. Windows may show a SmartScreen warning because the executable is not code-signed.
+When packaging finishes, the portable app is `release/IPTV-1.5.exe`. Copy that file to your Desktop and double-click it to launch IPTV. It does not install the app or create a shortcut; app data is stored in your Windows user profile. Existing Signal Desktop credentials and local settings continue to use their original data folder. Windows may show a SmartScreen warning because the executable is not code-signed.
