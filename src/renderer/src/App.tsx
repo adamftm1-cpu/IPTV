@@ -477,6 +477,7 @@ function App(): JSX.Element {
       setEmbeddedTracks(result.tracks)
       setStreamMediaDetails(result.mediaDetails ?? null)
       setTrackDiscoveryError(result.error ?? '')
+      if (result.mediaDetails?.audioCodec === 'ac3' && !activePlayback.session.transcoded) retryAudioTranscode()
     }).catch((error: unknown) => {
       if (!cancelled && playbackTokenRef.current === activePlayback.session.token) {
         setTrackDiscoveryError(error instanceof Error ? error.message : 'Could not inspect this stream for alternate tracks.')
@@ -892,7 +893,8 @@ function App(): JSX.Element {
       setPlaybackError('The connection to this stream failed. Check your connection or retry the channel.')
       return
     }
-    if (error?.code === MediaError.MEDIA_ERR_DECODE && !playback.session.transcoded) {
+    if ((error?.code === MediaError.MEDIA_ERR_DECODE || error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED)
+      && !playback.session.transcoded) {
       retryAudioTranscode()
       return
     }
