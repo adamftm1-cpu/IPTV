@@ -22,9 +22,11 @@ On Windows, open this folder in a terminal after installing Node.js.
 ## Run locally
 
 ```powershell
-npm install
+npm ci
 npm run dev
 ```
+
+If dependencies become damaged, run `npm ci` again to replace `node_modules` from the lockfile.
 
 ## Build
 

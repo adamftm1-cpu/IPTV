@@ -1,6 +1,9 @@
 node_modules/
+node_modules-corrupt-*/
 out/
 dist/
+release/*.exe
+release/win-unpacked/
 *.tsbuildinfo
 .env
 .env.*
