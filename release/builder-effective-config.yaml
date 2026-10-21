@@ -1,0 +1,19 @@
+directories:
+  output: release
+  buildResources: build
+appId: com.signal.desktop
+productName: Signal Desktop
+asarUnpack:
+  - node_modules/ffmpeg-static/ffmpeg.exe
+files:
+  - filter:
+      - out/**/*
+      - package.json
+win:
+  target:
+    - target: portable
+      arch:
+        - x64
+portable:
+  artifactName: Signal-Desktop-${version}-portable.${ext}
+electronVersion: 44.9.0

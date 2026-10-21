@@ -1,0 +1,67 @@
+{
+  "name": "iptv-desktop",
+  "productName": "IPTV",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "npm run typecheck && electron-vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "preview": "electron-vite preview",
+    "dist:win": "npm run build && electron-builder --win portable --x64"
+  },
+  "dependencies": {
+    "ffmpeg-static": "^5.3.0",
+    "hls.js": "^1.7.3",
+    "lucide-react": "^0.468.0",
+    "mpegts.js": "^1.8.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^6.1.2",
+    "electron": "^44.9.0",
+    "electron-builder": "^26.15.3",
+    "electron-vite": "^6.0.0",
+    "typescript": "^5.7.2",
+    "vite": "^8.3.4"
+  },
+  "build": {
+    "appId": "com.iptv.desktop",
+    "productName": "IPTV",
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "icon": "assets/iptv.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "asarUnpack": [
+      "node_modules/ffmpeg-static/ffmpeg.exe"
+    ],
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "portable": {
+      "artifactName": "IPTV-${version}-portable.${ext}"
+    }
+  },
+  "allowScripts": {
+    "electron@33.4.11": true,
+    "esbuild@0.25.12": true,
+    "esbuild@0.21.5": true
+  }
+}
