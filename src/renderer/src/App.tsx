@@ -64,6 +64,7 @@ const initialStartupProgress: StartupProgress = { live: 'pending', movie: 'pendi
 const RECENTLY_ADDED = '__recently_added__'
 const FAVORITES_STORAGE_KEY = 'signal-favorites-v1'
 const WATCH_PROGRESS_STORAGE_KEY = 'iptv-watch-progress-v1'
+const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone
 
 const navigation: { label: Section; icon: typeof Compass }[] = [
   { label: 'Discover', icon: Compass },
@@ -89,7 +90,7 @@ const posterStyles = ['moss', 'ocean', 'coral', 'plum']
 
 function dateInTimezone(timestamp: number, timezone?: string): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: timezone || 'UTC', year: 'numeric', month: '2-digit', day: '2-digit',
+    timeZone: timezone || localTimezone, year: 'numeric', month: '2-digit', day: '2-digit',
   }).formatToParts(new Date(timestamp * 1000))
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
   return `${values.year}-${values.month}-${values.day}`
@@ -215,6 +216,7 @@ function App(): JSX.Element {
   const [selectedSeason, setSelectedSeason] = useState('')
   const [seriesLoading, setSeriesLoading] = useState(false)
   const [seriesError, setSeriesError] = useState('')
+  const seriesRequestGenerationRef = useRef(0)
   const [favoriteKeys, setFavoriteKeys] = useState<string[]>(() => {
     try {
       const stored: unknown = JSON.parse(window.localStorage.getItem(FAVORITES_STORAGE_KEY) ?? '[]')
@@ -769,22 +771,24 @@ function App(): JSX.Element {
       : activeSection === 'Live TV' || activeSection === "What's on" || activeSection === 'Catch-up'
         ? catalog?.errors.live
         : Object.values(catalog?.errors ?? {}).filter(Boolean).join(' ')
-  const currentProgramIndex = channelEpg.findIndex((program) =>
-    program.startTimestamp <= Date.now() / 1000 && program.endTimestamp > Date.now() / 1000,
+  const nowTimestamp = Date.now() / 1000
+  const currentProgram = channelEpg.find((program) =>
+    program.startTimestamp <= nowTimestamp && program.endTimestamp > nowTimestamp,
   )
-  const currentProgram = channelEpg[currentProgramIndex >= 0 ? currentProgramIndex : 0]
-  const nextProgram = channelEpg[currentProgramIndex >= 0 ? currentProgramIndex + 1 : 1]
+  const nextProgram = channelEpg
+    .filter((program) => program.startTimestamp > nowTimestamp && program.endTimestamp > program.startTimestamp)
+    .sort((left, right) => left.startTimestamp - right.startTimestamp)[0]
 
   function formatEpgTime(program: ProviderEpgProgram): string {
     const timestamp = program.startTimestamp || Date.parse(program.start) / 1000
     return Number.isFinite(timestamp) && timestamp > 0
-      ? new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: providerStatus.serverTimezone ?? 'UTC' }).format(new Date(timestamp * 1000))
+      ? new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: localTimezone }).format(new Date(timestamp * 1000))
       : program.start
   }
 
   function formatProviderTimestamp(timestamp: number): string {
     return new Intl.DateTimeFormat(undefined, {
-      hour: 'numeric', minute: '2-digit', timeZone: providerStatus.serverTimezone ?? 'UTC',
+      hour: 'numeric', minute: '2-digit', timeZone: localTimezone,
     }).format(new Date(timestamp * 1000))
   }
 
@@ -834,6 +838,12 @@ function App(): JSX.Element {
 
   function previewPlayback(title: string): void {
     setNotice(`${title} is preview artwork. Connect a provider to play content.`)
+  }
+
+  function closeSeriesDialog(): void {
+    seriesRequestGenerationRef.current += 1
+    setSelectedSeries(null)
+    setSeriesLoading(false)
   }
 
   function toggleFavorite(item: ProviderCatalogItem): void {
@@ -1007,7 +1017,7 @@ function App(): JSX.Element {
         const guide = await window.desktop.loadChannelArchiveEpg(program.catalogItem.id)
         const pastPrograms = guide.filter((item) => item.startTimestamp > 0 && item.endTimestamp > item.startTimestamp && item.endTimestamp <= Date.now() / 1000)
         setArchivePrograms(pastPrograms)
-        const dates = [...new Set(pastPrograms.map((item) => dateInTimezone(item.startTimestamp, providerStatus.serverTimezone)))].sort().reverse()
+        const dates = [...new Set(pastPrograms.map((item) => dateInTimezone(item.startTimestamp, localTimezone)))].sort().reverse()
         setArchiveDate(dates[0] ?? '')
         if (pastPrograms.length === 0) setArchiveError('The provider returned no past catch-up programmes for this channel.')
       } catch (error) {
@@ -1019,6 +1029,7 @@ function App(): JSX.Element {
     }
 
     if (program.catalogItem.kind === 'series') {
+      const requestGeneration = ++seriesRequestGenerationRef.current
       setSelectedSeries(program)
       setSeriesEpisodes([])
       setSeriesDescription('')
@@ -1027,12 +1038,15 @@ function App(): JSX.Element {
       setSeriesLoading(true)
       try {
         const details = await window.desktop.loadSeriesEpisodes(program.catalogItem.id)
+        if (requestGeneration !== seriesRequestGenerationRef.current) return
         setSeriesEpisodes(details.episodes)
         setSeriesDescription(details.plot)
       } catch (error) {
-        setSeriesError(error instanceof Error ? error.message : 'Could not load this series episodes.')
+        if (requestGeneration === seriesRequestGenerationRef.current) {
+          setSeriesError(error instanceof Error ? error.message : 'Could not load this series episodes.')
+        }
       } finally {
-        setSeriesLoading(false)
+        if (requestGeneration === seriesRequestGenerationRef.current) setSeriesLoading(false)
       }
       return
     }
@@ -1546,8 +1560,7 @@ function App(): JSX.Element {
 
         <div className="sidebar-bottom">
           <div className={`provider-status ${providerStatus.connected ? 'is-connected' : ''}`}><span className="status-dot" /><span>{providerStatusLoading ? 'Checking provider…' : providerStatus.connected ? `Connected · ${providerStatus.username}` : providerStatus.saved ? 'Saved account offline' : 'No provider connected'}</span></div>
-          <button className="connect-button" type="button" onClick={() => { setLoginError(''); setLoginOpen(true) }}><Settings2 size={16} />{providerStatus.connected ? 'Manage provider' : 'Connect provider'}</button>
-          <div className="profile-row"><div className="profile-avatar">S</div><div className="profile-copy"><strong>Local profile</strong><span>Personal library</span></div><ChevronDown size={16} className="profile-chevron" /></div>
+          <button className="connect-button" type="button" aria-label={providerStatus.connected ? 'Manage provider account' : 'Connect provider account'} title={providerStatus.connected ? 'Manage provider account' : 'Connect provider account'} onClick={() => { setLoginError(''); setLoginOpen(true) }}><Settings2 size={16} />{providerStatus.connected ? 'Manage provider' : 'Connect provider'}</button>
         </div>
       </aside>
 
@@ -1555,7 +1568,7 @@ function App(): JSX.Element {
         <header className="topbar">
           <div className="breadcrumb"><span>YOUR SPACE</span><span className="crumb-slash">/</span><strong>{activeSection}</strong></div>
           <div className="topbar-actions">
-            <button className="provider-button" onClick={() => { setLoginError(''); setLoginOpen(true) }} type="button"><span className={`tiny-status ${providerStatus.connected ? 'online' : ''}`} />{providerStatus.connected ? 'Connected' : 'Add provider'}</button>
+            {!providerStatus.connected && <button className="provider-button" onClick={() => { setLoginError(''); setLoginOpen(true) }} type="button"><span className="tiny-status" />Add provider</button>}
           </div>
         </header>
 
@@ -1667,8 +1680,8 @@ function App(): JSX.Element {
 
       {selectedCatchupChannel && <div className="series-backdrop" onClick={() => setSelectedCatchupChannel(null)} role="presentation"><section className="series-modal catchup-modal" onClick={(event) => event.stopPropagation()} aria-labelledby="catchup-title" aria-modal="true" role="dialog">
         <div className="player-heading"><div><p className="eyebrow">CATCH-UP · {selectedCatchupChannel.category}</p><h2 id="catchup-title">{selectedCatchupChannel.title}</h2></div><button className="icon-button" onClick={() => setSelectedCatchupChannel(null)} type="button" aria-label="Close catch-up guide"><X size={19} /></button></div>
-        <div className="archive-toolbar"><label>Date<select className="category-select" disabled={archiveLoading || archivePrograms.length === 0} onChange={(event) => setArchiveDate(event.target.value)} value={archiveDate}>{[...new Set(archivePrograms.map((program) => dateInTimezone(program.startTimestamp, providerStatus.serverTimezone)))].sort().reverse().map((date) => <option key={date} value={date}>{date}</option>)}</select></label><span>{providerStatus.serverTimezone ?? 'UTC fallback; provider timezone unavailable'}</span></div>
-        {archiveLoading ? <div className="empty-state compact-empty"><div className="empty-icon"><RotateCw size={18} className="spin-icon" /></div><h3>Loading channel schedule</h3></div> : archiveError ? <div className="form-error" role="alert">{archiveError}</div> : <div className="episode-list archive-list">{archivePrograms.filter((program) => dateInTimezone(program.startTimestamp, providerStatus.serverTimezone) === archiveDate).map((program) => <button className="episode-row archive-row" key={`${program.startTimestamp}-${program.title}`} onClick={() => void startPlayback(selectedCatchupChannel, undefined, program)} type="button"><span className="archive-time">{formatProviderTimestamp(program.startTimestamp)}<small>{formatProviderTimestamp(program.endTimestamp)}</small></span><span className="episode-copy"><strong>{program.title}</strong><span>{program.description || 'Catch-up programme'}</span></span><span className="episode-play"><Play size={14} fill="currentColor" /></span></button>)}</div>}
+        <div className="archive-toolbar"><label>Date<select className="category-select" disabled={archiveLoading || archivePrograms.length === 0} onChange={(event) => setArchiveDate(event.target.value)} value={archiveDate}>{[...new Set(archivePrograms.map((program) => dateInTimezone(program.startTimestamp, localTimezone)))].sort().reverse().map((date) => <option key={date} value={date}>{date}</option>)}</select></label><span>Local time · {localTimezone}</span></div>
+        {archiveLoading ? <div className="empty-state compact-empty"><div className="empty-icon"><RotateCw size={18} className="spin-icon" /></div><h3>Loading channel schedule</h3></div> : archiveError ? <div className="form-error" role="alert">{archiveError}</div> : <div className="episode-list archive-list">{archivePrograms.filter((program) => dateInTimezone(program.startTimestamp, localTimezone) === archiveDate).map((program) => <button className="episode-row archive-row" key={`${program.startTimestamp}-${program.title}`} onClick={() => void startPlayback(selectedCatchupChannel, undefined, program)} type="button"><span className="archive-time">{formatProviderTimestamp(program.startTimestamp)}<small>{formatProviderTimestamp(program.endTimestamp)}</small></span><span className="episode-copy"><strong>{program.title}</strong><span>{program.description || 'Catch-up programme'}</span></span><span className="episode-play"><Play size={14} fill="currentColor" /></span></button>)}</div>}
       </section></div>}
 
       {startupLoading && <div className="startup-screen" role="status" aria-live="polite"><section className="startup-panel"><div className="startup-brand"><img className="iptv-logo" src={iptvLogo} alt="IPTV" /></div><h2>Loading your provider</h2><p className="startup-subtitle">Loading the full catalog and initial channel guide.</p><div className="startup-steps">{([
@@ -1682,8 +1695,8 @@ function App(): JSX.Element {
         return <div className={`startup-step ${status}`} key={phase}><span className="startup-step-icon">{status === 'complete' || status === 'skipped' ? <Check size={15} /> : status === 'loading' ? <RotateCw size={15} className="spin-icon" /> : status === 'error' ? <X size={15} /> : <span />}</span><span className="startup-step-copy"><strong>{title}</strong><small>{status === 'error' ? error ?? 'Provider did not return this data.' : status === 'complete' ? description + ' ready' : status === 'skipped' ? 'No channel in first category' : description}</small></span><span className="startup-step-state">{status === 'complete' || status === 'skipped' ? 'READY' : status === 'error' ? 'SKIPPED' : status === 'loading' ? 'LOADING' : 'QUEUED'}</span></div>
       })}</div></section></div>}
 
-      {selectedSeries && <div className="series-backdrop" onClick={() => setSelectedSeries(null)} role="presentation"><section className="series-modal" onClick={(event) => event.stopPropagation()} aria-labelledby="series-title" aria-modal="true" role="dialog">
-        <div className="player-heading"><div><p className="eyebrow">SERIES · {selectedSeries.category}</p><h2 id="series-title">{selectedSeries.title}</h2></div><button className="icon-button" onClick={() => setSelectedSeries(null)} type="button" aria-label="Close episode list"><X size={19} /></button></div>
+      {selectedSeries && <div className="series-backdrop" onClick={closeSeriesDialog} role="presentation"><section className="series-modal" onClick={(event) => event.stopPropagation()} aria-labelledby="series-title" aria-modal="true" role="dialog">
+        <div className="player-heading"><div><p className="eyebrow">SERIES · {selectedSeries.category}</p><h2 id="series-title">{selectedSeries.title}</h2></div><button className="icon-button" onClick={closeSeriesDialog} type="button" aria-label="Close episode list"><X size={19} /></button></div>
         {(selectedSeries.catalogItem?.iconUrl || seriesDescription) && <div className="series-summary">
           {selectedSeries.catalogItem?.iconUrl && <img src={selectedSeries.catalogItem.iconUrl} alt="" onError={(event) => { event.currentTarget.hidden = true }} />}
           {seriesDescription && <p>{seriesDescription}</p>}
@@ -1713,7 +1726,7 @@ function App(): JSX.Element {
           {playbackError && <div className="player-error-row"><p className="player-error" role="alert">{playbackError}</p><button className="player-retry" disabled={retryingPlayback} onClick={() => void retryCurrentPlayback()} type="button">{retryingPlayback ? 'Retrying…' : 'Retry stream'}</button></div>}</div><aside className="playback-info"><p className="eyebrow">{playback.program.kind === 'Live' ? 'CHANNEL INFORMATION' : 'CONTENT INFORMATION'}</p><h3>{playback.program.title}</h3><dl className="channel-details"><div><dt>Type</dt><dd>{playback.catchupProgram ? 'Catch-up' : playback.program.kind}</dd></div><div><dt>Category</dt><dd>{playback.program.category}</dd></div>{playback.program.catalogItem && <div><dt>Provider ID</dt><dd>{playback.program.catalogItem.id}</dd></div>}{playback.program.kind === 'Live' && <div><dt>Catch-up</dt><dd>{playback.program.archiveAvailable ? `Available${playback.program.catalogItem?.archiveDays ? ` · ${playback.program.catalogItem.archiveDays} days` : ''}` : 'Not listed'}</dd></div>}</dl>
           {(playback.episode || playback.program.kind === 'Movie') && <section className="stream-details"><p className="eyebrow">STREAM DETAILS</p>{trackDiscoveryLoading ? <p className="stream-details-status">Inspecting source stream…</p> : streamMediaDetails && Object.keys(streamMediaDetails).length > 0 ? <dl className="channel-details">{streamMediaDetails.videoCodec && <div><dt>Video</dt><dd>{formatCodecName(streamMediaDetails.videoCodec)}{streamMediaDetails.videoResolution ? ` · ${streamMediaDetails.videoResolution}` : ''}</dd></div>}{streamMediaDetails.audioCodec && <div><dt>Audio</dt><dd>{formatCodecName(streamMediaDetails.audioCodec)}{streamMediaDetails.audioChannels ? ` · ${streamMediaDetails.audioChannels}` : ''}</dd></div>}{streamMediaDetails.audioSampleRate && <div><dt>Sample rate</dt><dd>{`${(streamMediaDetails.audioSampleRate / 1000).toFixed(streamMediaDetails.audioSampleRate % 1000 ? 1 : 0)} kHz`}</dd></div>}</dl> : playback.session.format === 'm3u8' || playback.session.format === 'm3u' ? <p className="stream-details-status">Codec details are not available for HLS streams.</p> : <p className="stream-details-status">{trackDiscoveryError ? 'Could not read stream details.' : 'No audio or video details were detected.'}</p>}</section>}
           {playback.program.kind === 'Movie' && playback.movieInfo?.plot && <section className="epg-panel movie-description"><p className="eyebrow">ABOUT THIS MOVIE</p><p>{playback.movieInfo.plot}</p></section>}
-          {playback.catchupProgram ? <section className="epg-panel"><p className="eyebrow">CATCH-UP PROGRAMME</p><article className="guide-item current-guide"><span className="guide-time">{formatProviderTimestamp(playback.catchupProgram.startTimestamp)}</span><strong>{playback.catchupProgram.title}</strong>{playback.catchupProgram.description && <p>{playback.catchupProgram.description}</p>}</article></section> : playback.program.kind === 'Live' && <section className="epg-panel"><p className="eyebrow">PROGRAM GUIDE</p>{epgLoading ? <p className="guide-empty">Loading channel guide…</p> : epgError ? <p className="guide-empty">{epgError}</p> : currentProgram ? <><article className="guide-item current-guide"><span className="guide-time">NOW · {formatEpgTime(currentProgram)}</span><strong>{currentProgram.title}</strong>{currentProgram.description && <p>{currentProgram.description}</p>}</article>{nextProgram && <article className="guide-item"><span className="guide-time">NEXT · {formatEpgTime(nextProgram)}</span><strong>{nextProgram.title}</strong>{nextProgram.description && <p>{nextProgram.description}</p>}</article>}</> : <p className="guide-empty">No EPG information was supplied for this channel.</p>}</section>}
+          {playback.catchupProgram ? <section className="epg-panel"><p className="eyebrow">CATCH-UP PROGRAMME</p><article className="guide-item current-guide"><span className="guide-time">{formatProviderTimestamp(playback.catchupProgram.startTimestamp)}</span><strong>{playback.catchupProgram.title}</strong>{playback.catchupProgram.description && <p>{playback.catchupProgram.description}</p>}</article></section> : playback.program.kind === 'Live' && <section className="epg-panel"><p className="eyebrow">PROGRAM GUIDE</p>{epgLoading ? <p className="guide-empty">Loading channel guide…</p> : epgError ? <p className="guide-empty">{epgError}</p> : currentProgram || nextProgram ? <>{currentProgram && <article className="guide-item current-guide"><span className="guide-time">NOW · {formatEpgTime(currentProgram)}</span><strong>{currentProgram.title}</strong>{currentProgram.description && <p>{currentProgram.description}</p>}</article>}{nextProgram && <article className="guide-item"><span className="guide-time">NEXT · {formatEpgTime(nextProgram)}</span><strong>{nextProgram.title}</strong>{nextProgram.description && <p>{nextProgram.description}</p>}</article>}</> : <p className="guide-empty">No EPG information was supplied for this channel.</p>}</section>}
           {playback.episode?.plot && <p className="episode-plot">{playback.episode.plot}</p>}
         </aside></div>
       </section></div>, playerPopoutDocument?.body ?? document.body)}
@@ -1722,17 +1735,23 @@ function App(): JSX.Element {
 
       {loginOpen && <div className="modal-backdrop" onClick={() => setLoginOpen(false)} role="presentation"><section className="login-modal" onClick={(event) => event.stopPropagation()} aria-labelledby="login-title" aria-modal="true" role="dialog">
         <div className="modal-top"><div className="modal-icon"><LockKeyhole size={18} /></div><button className="icon-button" onClick={() => setLoginOpen(false)} type="button" aria-label="Close dialog"><X size={18} /></button></div>
-        <p className="eyebrow">PROVIDER CONNECTION</p><h2 id="login-title">Bring your channels in.</h2><p className="modal-copy">Use the Xtream Codes details supplied by your provider. We verify them with its player API before saving.</p>
-        {providerStatus.connected && <div className="connected-account"><Check size={15} /><span>Connected as <strong>{providerStatus.username}</strong></span></div>}
-        <form className="login-form" onSubmit={connectProvider}>
-          <label>Server URL<input autoComplete="url" name="serverUrl" onChange={(event) => setServerUrlDraft(event.target.value)} placeholder="https://provider.example" required type="url" /></label>
-          {/^http:\/\//i.test(serverUrlDraft.trim()) && <p className="security-warning" role="status">This server uses unencrypted HTTP. Your login details can be seen in transit.</p>}
-          <label>Username<input autoComplete="username" name="username" placeholder="Your username" required /></label>
-          <label>Password<input autoComplete="current-password" name="password" placeholder="Your password" required type="password" /></label>
-          {loginError && <p className="form-error" role="alert">{loginError}</p>}
-          <button className="submit-button" disabled={connecting} type="submit">{connecting ? 'Connecting…' : 'Connect account'} {!connecting && <Play size={14} fill="currentColor" />}</button>
-        </form>
-        {providerStatus.connected ? <button className="disconnect-button" onClick={() => void removeProvider()} type="button">Disconnect and remove saved login</button> : <p className="privacy-note"><LockKeyhole size={13} /> Saved encrypted with Windows secure storage.</p>}
+        {providerStatus.connected ? <>
+          <p className="eyebrow">PROVIDER ACCOUNT</p><h2 id="login-title">You're connected.</h2>
+          <p className="modal-copy">Your provider account is connected on this PC.</p>
+          <div className="connected-account"><Check size={15} /><span>Connected as <strong>{providerStatus.username}</strong></span></div>
+          <button className="disconnect-button" onClick={() => void removeProvider()} type="button">Log out and remove saved login</button>
+        </> : <>
+          <p className="eyebrow">PROVIDER CONNECTION</p><h2 id="login-title">Bring your channels in.</h2><p className="modal-copy">Use the Xtream Codes details supplied by your provider. We verify them with its player API before saving.</p>
+          <form className="login-form" onSubmit={connectProvider}>
+            <label>Server URL<input autoComplete="url" name="serverUrl" onChange={(event) => setServerUrlDraft(event.target.value)} placeholder="https://provider.example" required type="url" /></label>
+            {/^http:\/\//i.test(serverUrlDraft.trim()) && <p className="security-warning" role="status">This server uses unencrypted HTTP. Your login details can be seen in transit.</p>}
+            <label>Username<input autoComplete="username" name="username" placeholder="Your username" required /></label>
+            <label>Password<input autoComplete="current-password" name="password" placeholder="Your password" required type="password" /></label>
+            {loginError && <p className="form-error" role="alert">{loginError}</p>}
+            <button className="submit-button" disabled={connecting} type="submit">{connecting ? 'Connecting…' : 'Connect account'} {!connecting && <Play size={14} fill="currentColor" />}</button>
+          </form>
+          <p className="privacy-note"><LockKeyhole size={13} /> Saved encrypted with Windows secure storage.</p>
+        </>}
       </section></div>}
     </div>
   )

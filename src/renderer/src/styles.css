@@ -25,7 +25,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--lime); outl
 .renderer-fallback p { margin: 0 0 18px; color: #929a90; font-size: 11px; line-height: 1.6; }
 .renderer-error-detail { width: 100%; max-height: 180px; overflow: auto; margin: 0 0 18px; padding: 10px; border: 1px solid #70463f; border-radius: 3px; color: #ffb2a4; background: #422b2838; font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .renderer-fallback .submit-button { width: auto; }
-.sidebar { width: 230px; min-width: 230px; min-height: 100vh; padding: 28px 16px 17px; display: flex; flex-direction: column; border-right: 1px solid #222823; background: var(--sidebar); }
+.sidebar { position: sticky; top: 0; width: 230px; min-width: 230px; height: 100vh; min-height: 100vh; overflow-y: auto; flex-shrink: 0; padding: 28px 16px 17px; display: flex; flex-direction: column; align-self: flex-start; border-right: 1px solid #222823; background: var(--sidebar); }
 .brand { width: fit-content; display: flex; align-items: center; margin: 0 0 54px 5px; padding: 0; border: 0; background: transparent; cursor: pointer; }
 .iptv-logo { display: block; width: 132px; height: auto; }
 .fallback-logo { width: 100%; }
@@ -45,12 +45,6 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--lime); outl
 .is-connected .status-dot, .tiny-status.online { background: var(--lime); box-shadow: 0 0 10px #c5f36a55; }
 .connect-button { width: 100%; height: 37px; display: flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid #39413a; border-radius: 4px; color: #e3e8df; background: #1a201b; cursor: pointer; font-size: 10px; font-weight: 700; transition: border-color .2s, background .2s; }
 .connect-button:hover { border-color: #687760; background: #202820; }
-.profile-row { display: flex; align-items: center; gap: 9px; padding: 19px 2px 0; }
-.profile-avatar { width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid #59604f; border-radius: 50%; color: var(--lime); background: #2a3026; font-size: 11px; font-weight: 800; }
-.profile-copy { flex: 1; display: grid; gap: 3px; }
-.profile-copy strong { color: #dce1d8; font-size: 10px; }
-.profile-copy span { color: #737b72; font-size: 9px; }
-.profile-chevron { color: #747c73; }
 .main-panel { min-width: 0; flex: 1; }
 .topbar { position: sticky; top: 0; z-index: 3; height: 68px; padding: 0 4%; display: flex; align-items: center; justify-content: space-between; gap: 22px; border-bottom: 1px solid #222823; background: #101311ed; backdrop-filter: blur(14px); }
 .breadcrumb { display: flex; align-items: center; gap: 10px; color: #747d73; font: 10px var(--mono); white-space: nowrap; }
@@ -397,11 +391,11 @@ h1 { margin-bottom: 7px; color: #f2f4ee; font-size: 29px; font-weight: 600; line
 @media (max-width: 900px) {
 	.sidebar { width: 66px; min-width: 66px; align-items: center; padding: 20px 8px 14px; }
 	.brand { margin: 0 0 43px; }
-	.brand > span:last-child, .sidebar-label, .nav-link span, .sidebar-rule, .provider-status, .connect-button, .profile-copy, .profile-chevron { display: none; }
+	.brand > span:last-child, .sidebar-label, .nav-link span, .sidebar-rule, .provider-status { display: none; }
 	.navigation { width: 100%; }
 	.nav-link { justify-content: center; padding: 0; }
 	.sidebar-bottom { width: 100%; display: flex; justify-content: center; }
-	.profile-row { padding: 0; }
+	.connect-button { width: 36px; padding: 0; font-size: 0; }
 	.topbar { padding: 0 20px; }
 	.page-content { padding-right: 20px; padding-left: 20px; }
 	.app-footer { left: 66px; padding-right: 20px; padding-left: 20px; }

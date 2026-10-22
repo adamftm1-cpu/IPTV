@@ -89,6 +89,25 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     ...codecArguments, '-f', 'mpegts', 'pipe:1',
   ], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
   session.transcoder = transcoder
+  let processStarted = false
+  let resolveStartup: (started: boolean) => void = () => {}
+  const startup = new Promise<boolean>((resolve) => { resolveStartup = resolve })
+  transcoder.once('spawn', () => {
+    processStarted = true
+    resolveStartup(true)
+  })
+  transcoder.on('error', () => {
+    if (!processStarted) {
+      resolveStartup(false)
+      return
+    }
+    if (session.transcoder === transcoder) session.transcoder = undefined
+    transcoder.stdout?.destroy(new Error('FFmpeg transcoding failed.'))
+  })
+  if (!await startup) {
+    if (session.transcoder === transcoder) session.transcoder = undefined
+    return new Response('FFmpeg could not be started.', { status: 502, headers: corsHeaders() })
+  }
 
   const headers = corsHeaders()
   headers.set('Content-Type', 'video/mp2t')

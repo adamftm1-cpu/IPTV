@@ -215,8 +215,14 @@ export async function getProviderStatus(): Promise<ProviderStatus> {
   if (!credentials) return { connected: false, saved: false }
 
   try {
-    await authenticate(credentials)
-    return { connected: true, saved: true, serverUrl: credentials.serverUrl, username: credentials.username }
+    const { serverTimezone } = await authenticate(credentials)
+    return {
+      connected: true,
+      saved: true,
+      serverUrl: credentials.serverUrl,
+      username: credentials.username,
+      serverTimezone: serverTimezone ?? credentials.serverTimezone,
+    }
   } catch {
     return {
       connected: false,
