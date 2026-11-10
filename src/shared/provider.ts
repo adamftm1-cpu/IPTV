@@ -128,6 +128,30 @@ export interface PlaybackTrackDiscovery {
   error?: string
 }
 
+export interface PlaybackDiagnosticEntry {
+  timestamp: string
+  elapsedMs: number
+  event: string
+  playback?: {
+    kind: PlaybackRequest['kind']
+    title: string
+    format: string
+    transcoded: boolean
+  }
+  media?: {
+    currentTime: number
+    duration: number | null
+    paused: boolean
+    ended: boolean
+    seeking: boolean
+    readyState: number
+    networkState: number
+    errorCode: number | null
+    buffered: Array<{ start: number; end: number }>
+  }
+  details?: Record<string, string | number | boolean | null>
+}
+
 export interface DesktopBridge {
   connectProvider(credentials: ProviderCredentials): Promise<ProviderStatus>
   getProviderStatus(): Promise<ProviderStatus>
@@ -137,6 +161,7 @@ export interface DesktopBridge {
   loadPlaybackTracks(token: string): Promise<PlaybackTrackDiscovery>
   loadPlaybackSubtitle(token: string, trackIndex: number, startOffsetSeconds: number): Promise<string>
   closePlayback(token: string): Promise<void>
+  exportPlaybackDiagnostics(contents: string): Promise<boolean>
   onPlayerPopoutClosed(callback: () => void): () => void
   loadChannelEpg(streamId: string): Promise<ProviderEpgProgram[]>
   loadChannelArchiveEpg(streamId: string): Promise<ProviderEpgProgram[]>

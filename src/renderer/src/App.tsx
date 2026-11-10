@@ -12,6 +12,7 @@ import {
   Check,
   ChevronDown,
   Clapperboard,
+  Download,
   Clock3,
   Compass,
   Film,
@@ -32,7 +33,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react'
-import { SUBTITLE_WINDOW_SECONDS, type PlaybackMediaDetails, type PlaybackRequest, type PlaybackSession, type PlaybackTrack, type ProviderCatalog, type ProviderCatalogItem, type ProviderContentKind, type ProviderEpgProgram, type ProviderEpisode, type ProviderLoadPhase, type ProviderLoadProgress, type ProviderLoadStatus, type ProviderMediaInfo, type ProviderStatus } from '../../shared/provider'
+import { SUBTITLE_WINDOW_SECONDS, type PlaybackDiagnosticEntry, type PlaybackMediaDetails, type PlaybackRequest, type PlaybackSession, type PlaybackTrack, type ProviderCatalog, type ProviderCatalogItem, type ProviderContentKind, type ProviderEpgProgram, type ProviderEpisode, type ProviderLoadPhase, type ProviderLoadProgress, type ProviderLoadStatus, type ProviderMediaInfo, type ProviderStatus } from '../../shared/provider'
 
 type Section = 'Discover' | 'Live TV' | "What's on" | 'Movies' | 'Series' | 'Catch-up' | 'My list' | 'Search'
 type Program = { title: string; kind: 'Live' | 'Movie' | 'Series'; detail: string; art: string; category: string; archiveAvailable: boolean; providerItem: boolean; catalogItem?: ProviderCatalogItem }
@@ -65,6 +66,7 @@ const RECENTLY_ADDED = '__recently_added__'
 const FAVORITES_STORAGE_KEY = 'signal-favorites-v1'
 const WATCH_PROGRESS_STORAGE_KEY = 'iptv-watch-progress-v1'
 const PROVIDER_STORAGE_MIGRATION_KEY = 'iptv-provider-storage-migrated-v1'
+const PLAYBACK_DIAGNOSTIC_LIMIT = 7_200
 const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone
 
 const navigation: { label: Section; icon: typeof Compass }[] = [
@@ -256,6 +258,10 @@ function App(): JSX.Element {
   const mediaRecoveryAttempted = useRef(false)
   const playbackTokenRef = useRef<string | null>(null)
   const playbackEpgRequestRef = useRef(0)
+  const playbackDiagnosticsRef = useRef<PlaybackDiagnosticEntry[]>([])
+  const playbackDiagnosticsStartedAtRef = useRef(Date.now())
+  const playbackDiagnosticsDroppedRef = useRef(0)
+  const [diagnosticExporting, setDiagnosticExporting] = useState(false)
   const stallTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const automaticStallRetriesRef = useRef(0)
   const playbackStartedRef = useRef(false)
@@ -269,6 +275,74 @@ function App(): JSX.Element {
   const [videoClock, setVideoClock] = useState({ current: 0, duration: 0 })
   const [seekTarget, setSeekTarget] = useState<number | null>(null)
   const controlsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  function recordPlaybackDiagnostic(
+    event: string,
+    details?: Record<string, string | number | boolean | null>,
+  ): void {
+    const activePlayback = activePlaybackRef.current
+    const video = videoRef.current
+    const entry: PlaybackDiagnosticEntry = {
+      timestamp: new Date().toISOString(),
+      elapsedMs: Date.now() - playbackDiagnosticsStartedAtRef.current,
+      event,
+      ...(activePlayback ? {
+        playback: {
+          kind: activePlayback.request.kind,
+          title: activePlayback.program.title,
+          format: activePlayback.session.format,
+          transcoded: activePlayback.session.transcoded,
+        },
+      } : {}),
+      ...(video ? {
+        media: {
+          currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
+          duration: Number.isFinite(video.duration) ? video.duration : null,
+          paused: video.paused,
+          ended: video.ended,
+          seeking: video.seeking,
+          readyState: video.readyState,
+          networkState: video.networkState,
+          errorCode: video.error?.code ?? null,
+          buffered: Array.from({ length: video.buffered.length }, (_, index) => ({
+            start: video.buffered.start(index),
+            end: video.buffered.end(index),
+          })),
+        },
+      } : {}),
+      ...(details ? { details } : {}),
+    }
+    playbackDiagnosticsRef.current.push(entry)
+    if (playbackDiagnosticsRef.current.length > PLAYBACK_DIAGNOSTIC_LIMIT) {
+      playbackDiagnosticsRef.current.shift()
+      playbackDiagnosticsDroppedRef.current += 1
+    }
+  }
+
+  async function exportPlaybackDiagnostics(): Promise<void> {
+    if (playbackDiagnosticsRef.current.length === 0 || diagnosticExporting) return
+    setDiagnosticExporting(true)
+    try {
+      const contents = JSON.stringify({
+        application: 'IPTV',
+        schemaVersion: 1,
+        exportedAt: new Date().toISOString(),
+        sampleIntervalMs: 1000,
+        maxEntries: PLAYBACK_DIAGNOSTIC_LIMIT,
+        droppedEntryCount: playbackDiagnosticsDroppedRef.current,
+        credentialsIncluded: false,
+        streamUrlsIncluded: false,
+        entries: playbackDiagnosticsRef.current,
+      }, null, 2)
+      const saved = await window.desktop.exportPlaybackDiagnostics(contents)
+      if (saved) setNotice('Playback diagnostics exported. Review the file before sharing it.')
+    } catch (error) {
+      console.error('Could not export playback diagnostics:', error)
+      setNotice('Playback diagnostics could not be exported.')
+    } finally {
+      setDiagnosticExporting(false)
+    }
+  }
 
   function cacheChannelEpg(streamId: string, programs: ProviderEpgProgram[]): void {
     epgCacheRef.current = { ...epgCacheRef.current, [streamId]: programs }
@@ -518,6 +592,13 @@ function App(): JSX.Element {
   }, [playback])
 
   useEffect(() => {
+    if (!playback) return
+    recordPlaybackDiagnostic('playback-session-active')
+    const sampler = setInterval(() => recordPlaybackDiagnostic('sample'), 1000)
+    return () => clearInterval(sampler)
+  }, [playback?.session.token])
+
+  useEffect(() => {
     if (stallTimeoutRef.current) clearTimeout(stallTimeoutRef.current)
     stallTimeoutRef.current = null
     playbackStartedRef.current = false
@@ -603,6 +684,11 @@ function App(): JSX.Element {
         hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_event, data) => setHlsAudioTracks(data.audioTracks))
         hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, (_event, data) => setHlsSubtitleTracks(data.subtitleTracks))
         hls.on(Hls.Events.ERROR, (_event, data) => {
+          recordPlaybackDiagnostic('hls-error', {
+            type: data.type,
+            fatal: data.fatal,
+            details: data.details,
+          })
           if (!data.fatal) return
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
             setPlaybackError('The connection to this stream failed. Check your connection or retry the channel.')
@@ -616,7 +702,7 @@ function App(): JSX.Element {
           }
         })
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          void video.play().catch(() => setPlaybackError('Press Play to start this stream.'))
+          void video.play().catch(handlePlayRejected)
         })
         hls.loadSource(playback.session.url)
         hls.attachMedia(video)
@@ -631,7 +717,7 @@ function App(): JSX.Element {
       }
       if (video.canPlayType('application/vnd.apple.mpegurl')) {
         video.src = playback.session.url
-        void video.play().catch(() => setPlaybackError('Press Play to start this stream.'))
+        void video.play().catch(handlePlayRejected)
       } else {
         setPlaybackError('This device cannot play HLS streams.')
       }
@@ -644,6 +730,7 @@ function App(): JSX.Element {
           { enableWorker: true, enableStashBuffer: playback.program.kind !== 'Live' || Boolean(playback.catchupProgram) },
         )
         transportStream.on(mpegts.Events.ERROR, (type) => {
+          recordPlaybackDiagnostic('mpegts-error', { type })
           if (type === mpegts.ErrorTypes.MEDIA_ERROR && !playback.session.transcoded) {
             retryAudioTranscode()
           } else {
@@ -654,7 +741,7 @@ function App(): JSX.Element {
         })
         transportStream.attachMediaElement(video)
         transportStream.load()
-        void Promise.resolve(transportStream.play()).catch(() => setPlaybackError('Press Play to start this stream.'))
+        void Promise.resolve(transportStream.play()).catch(handlePlayRejected)
         return () => {
           transportStream.destroy()
           video.pause()
@@ -669,7 +756,7 @@ function App(): JSX.Element {
         setPlaybackError(`This device cannot play the provider's .${format} format.`)
       } else {
         video.src = playback.session.url
-        void video.play().catch(() => setPlaybackError('Press Play to start this stream.'))
+        void video.play().catch(handlePlayRejected)
       }
     }
 
@@ -933,6 +1020,7 @@ function App(): JSX.Element {
 
   function retryAudioTranscode(): void {
     if (!playback || playback.session.transcoded || audioFallbackAttempted.current) return
+    recordPlaybackDiagnostic('audio-transcode-retry-requested')
     audioFallbackAttempted.current = true
     const previousToken = playback.session.token
     setPlaybackError('Retrying with compatible AAC audio…')
@@ -950,6 +1038,9 @@ function App(): JSX.Element {
       } : current)
       setPlaybackError('')
     }).catch((error: unknown) => {
+      recordPlaybackDiagnostic('audio-transcode-retry-failed', {
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      })
       setPlaybackError(error instanceof Error ? error.message : 'Audio compatibility retry failed.')
     })
   }
@@ -960,6 +1051,7 @@ function App(): JSX.Element {
 
   async function reconnectCurrentPlayback(automatic: boolean): Promise<void> {
     if (!playback || retryingPlayback) return
+    recordPlaybackDiagnostic(automatic ? 'automatic-reconnect-requested' : 'manual-reconnect-requested')
     const originalToken = playback.session.token
     const position = currentPlaybackPosition(playback)
     const request = requestAtCurrentPosition(playback, position)
@@ -983,6 +1075,7 @@ function App(): JSX.Element {
       setPlayback((current) => current ? { ...current, session, request } : current)
       setPlaybackError('')
     } catch (error) {
+      recordPlaybackDiagnostic('reconnect-failed', { errorName: error instanceof Error ? error.name : 'UnknownError' })
       setPlaybackError(error instanceof Error ? error.message : 'Could not reconnect to this provider stream.')
     } finally {
       setRetryingPlayback(false)
@@ -992,6 +1085,7 @@ function App(): JSX.Element {
   function handleVideoWaiting(): void {
     const video = videoRef.current
     if (!playbackStartedRef.current || !playback || !video || video.paused || stallTimeoutRef.current) return
+    recordPlaybackDiagnostic('waiting-or-stalled')
     const token = playback.session.token
     setPlaybackBuffering(true)
     setPlaybackError('Buffering stream…')
@@ -1002,6 +1096,7 @@ function App(): JSX.Element {
         return
       }
       if (automaticStallRetriesRef.current >= 2) {
+        recordPlaybackDiagnostic('automatic-reconnect-limit-reached')
         setPlaybackBuffering(false)
         setPlaybackError('The stream is still buffering. Check your connection or retry the stream.')
         return
@@ -1012,6 +1107,7 @@ function App(): JSX.Element {
   }
 
   function handleVideoPlaying(): void {
+    recordPlaybackDiagnostic('playing')
     if (stallTimeoutRef.current) clearTimeout(stallTimeoutRef.current)
     stallTimeoutRef.current = null
     playbackStartedRef.current = true
@@ -1022,6 +1118,7 @@ function App(): JSX.Element {
   }
 
   function handleVideoPause(): void {
+    recordPlaybackDiagnostic('pause')
     playbackStartedRef.current = false
     if (stallTimeoutRef.current) clearTimeout(stallTimeoutRef.current)
     stallTimeoutRef.current = null
@@ -1032,6 +1129,7 @@ function App(): JSX.Element {
 
   function handleVideoError(error: MediaError | null): void {
     if (!playback) return
+    recordPlaybackDiagnostic('media-error', { errorCode: error?.code ?? 0 })
     if (error?.code === MediaError.MEDIA_ERR_NETWORK) {
       setPlaybackError('The connection to this stream failed. Check your connection or retry the channel.')
       return
@@ -1049,6 +1147,12 @@ function App(): JSX.Element {
           ? 'unsupported media format'
           : 'media playback error'
     setPlaybackError(`Playback stopped: ${reason}. The provider may have ended the stream or used an unsupported codec.`)
+  }
+
+  function handlePlayRejected(error: unknown, message = 'Press Play to start this stream.'): void {
+    const errorName = error instanceof Error ? error.name : 'UnknownError'
+    recordPlaybackDiagnostic('play-rejected', { errorName })
+    setPlaybackError(message)
   }
 
   async function startPlayback(
@@ -1108,6 +1212,11 @@ function App(): JSX.Element {
         ...(startOffsetSeconds > 0 ? { startOffsetSeconds } : {}),
         ...(catchupProgram ? { startTimestamp: catchupProgram.startTimestamp, endTimestamp: catchupProgram.endTimestamp } : {}),
       }
+      recordPlaybackDiagnostic('open-requested', {
+        kind: request.kind,
+        format: request.extension ?? 'provider-default',
+        startOffsetSeconds: request.startOffsetSeconds ?? 0,
+      })
       const previousToken = playbackTokenRef.current
       const session = await window.desktop.openPlayback(request)
       if (previousToken) {
@@ -1143,6 +1252,7 @@ function App(): JSX.Element {
         }
       }
     } catch (error) {
+      recordPlaybackDiagnostic('open-failed', { errorName: error instanceof Error ? error.name : 'UnknownError' })
       setEpgLoading(false)
       setNotice(error instanceof Error ? error.message : 'Could not open this provider stream.')
     }
@@ -1295,7 +1405,7 @@ function App(): JSX.Element {
       closingPlayerPopoutRef.current = true
       popup.close()
       setTimeout(() => { closingPlayerPopoutRef.current = false }, 0)
-      void videoRef.current?.play().catch(() => setPlaybackError('Press Play to resume this stream.'))
+      void videoRef.current?.play().catch((error: unknown) => handlePlayRejected(error, 'Press Play to resume this stream.'))
       setPlaybackError(error instanceof Error ? error.message : 'Could not move the player to a separate window.')
     }
   }
@@ -1323,7 +1433,7 @@ function App(): JSX.Element {
       setPlayback((current) => current ? { ...current, session, request } : current)
       returnedToMain = true
     } catch (error) {
-      void videoRef.current?.play().catch(() => setPlaybackError('Press Play to resume this stream.'))
+      void videoRef.current?.play().catch((error: unknown) => handlePlayRejected(error, 'Press Play to resume this stream.'))
       setPlaybackError(error instanceof Error ? error.message : 'Could not return the player to the main window.')
     } finally {
       if (playerPopoutWindowRef.current === popup && (returnedToMain || popup.closed)) {
@@ -1389,8 +1499,10 @@ function App(): JSX.Element {
     const video = videoRef.current
     if (!video) return
     if (video.paused) {
-      void video.play().catch(() => setPlaybackError('Press Play to start this stream.'))
+      recordPlaybackDiagnostic('user-play-requested')
+      void video.play().catch(handlePlayRejected)
     } else {
+      recordPlaybackDiagnostic('user-pause-requested')
       video.pause()
     }
   }
@@ -1863,9 +1975,9 @@ function App(): JSX.Element {
       </section></div>}
 
       {playback && createPortal(<div className={`player-backdrop${playerPopoutDocument ? ' player-popout-backdrop' : ''}`} role="presentation"><section className="player-window" onClick={(event) => event.stopPropagation()} aria-labelledby="player-title" aria-modal="true" role="dialog">
-        <header className="player-heading"><div><p className="eyebrow">{playback.program.kind === 'Live' ? 'LIVE CHANNEL' : playback.episode ? `SERIES · SEASON ${playback.episode.season}` : playback.program.kind.toUpperCase()}</p><h2 id="player-title">{playback.program.title}{playback.episode ? ` · ${playback.episode.title}` : ''}</h2></div><div className="player-heading-actions"><button className="icon-button" onClick={() => playerPopoutDocument ? void returnPlayerToMain() : void popOutPlayer()} type="button" aria-label={playerPopoutDocument ? 'Return player to main app' : 'Pop player out into a separate window'} title={playerPopoutDocument ? 'Return to app' : 'Pop out player'}>{playerPopoutDocument ? <PanelsTopLeft size={18} /> : <PictureInPicture2 size={18} />}</button><button className="icon-button" onClick={closePlayback} type="button" aria-label="Close player"><X size={19} /></button></div></header>
+        <header className="player-heading"><div><p className="eyebrow">{playback.program.kind === 'Live' ? 'LIVE CHANNEL' : playback.episode ? `SERIES · SEASON ${playback.episode.season}` : playback.program.kind.toUpperCase()}</p><h2 id="player-title">{playback.program.title}{playback.episode ? ` · ${playback.episode.title}` : ''}</h2></div><div className="player-heading-actions"><button className="icon-button" disabled={diagnosticExporting} onClick={() => void exportPlaybackDiagnostics()} type="button" aria-label="Export playback diagnostics" title="Export playback diagnostics"><Download size={18} /></button><button className="icon-button" onClick={() => playerPopoutDocument ? void returnPlayerToMain() : void popOutPlayer()} type="button" aria-label={playerPopoutDocument ? 'Return player to main app' : 'Pop player out into a separate window'} title={playerPopoutDocument ? 'Return to app' : 'Pop out player'}>{playerPopoutDocument ? <PanelsTopLeft size={18} /> : <PictureInPicture2 size={18} />}</button><button className="icon-button" onClick={closePlayback} type="button" aria-label="Close player"><X size={19} /></button></div></header>
         <div className="player-layout"><div className="video-column"><div className={`video-frame${controlsVisible ? '' : ' controls-hidden'}`} onPointerMove={revealVideoControls} onPointerEnter={revealVideoControls} onFocusCapture={revealVideoControls} onKeyDown={revealVideoControls} ref={videoFrameRef}>
-          <video autoPlay playsInline ref={videoRef} onPlay={() => { playbackStartedRef.current = true; setIsPlaying(true) }} onPlaying={handleVideoPlaying} onWaiting={handleVideoWaiting} onStalled={handleVideoWaiting} onPause={handleVideoPause} onEnded={() => { if (playback?.episode || playback?.program.kind === 'Movie') removeWatchProgress(`${playback.episode ? 'episode' : 'movie'}:${playback.episode?.id ?? playback.program.catalogItem?.id}`) }} onVolumeChange={(event) => { setIsMuted(event.currentTarget.muted); setVideoVolume(event.currentTarget.volume) }} onError={(event) => handleVideoError(event.currentTarget.error)} onCanPlay={() => { if (!playbackBuffering) setPlaybackError('') }} onLoadedMetadata={(event) => { const video = event.currentTarget; const duration = video.duration; const resumeOffset = playback.session.transcoded ? 0 : playback.request.startOffsetSeconds ?? 0; if (resumeOffset > 0 && Number.isFinite(duration) && duration > resumeOffset && video.currentTime < resumeOffset) video.currentTime = resumeOffset; lastPlaybackPositionRef.current = currentPlaybackPosition(playback); setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onDurationChange={(event) => { const duration = event.currentTarget.duration; setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onTimeUpdate={handleVideoTimeUpdate}>
+          <video autoPlay playsInline ref={videoRef} onLoadStart={() => recordPlaybackDiagnostic('loadstart')} onLoadedData={() => recordPlaybackDiagnostic('loadeddata')} onPlay={() => { recordPlaybackDiagnostic('play'); playbackStartedRef.current = true; setIsPlaying(true) }} onPlaying={handleVideoPlaying} onWaiting={handleVideoWaiting} onStalled={handleVideoWaiting} onPause={handleVideoPause} onEnded={() => { recordPlaybackDiagnostic('ended'); if (playback?.episode || playback?.program.kind === 'Movie') removeWatchProgress(`${playback.episode ? 'episode' : 'movie'}:${playback.episode?.id ?? playback.program.catalogItem?.id}`) }} onAbort={() => recordPlaybackDiagnostic('abort')} onEmptied={() => recordPlaybackDiagnostic('emptied')} onSeeking={() => recordPlaybackDiagnostic('seeking')} onSeeked={() => recordPlaybackDiagnostic('seeked')} onVolumeChange={(event) => { setIsMuted(event.currentTarget.muted); setVideoVolume(event.currentTarget.volume) }} onError={(event) => handleVideoError(event.currentTarget.error)} onCanPlay={() => { recordPlaybackDiagnostic('canplay'); if (!playbackBuffering) setPlaybackError('') }} onLoadedMetadata={(event) => { const video = event.currentTarget; const duration = video.duration; recordPlaybackDiagnostic('loadedmetadata', { durationSeconds: Number.isFinite(duration) ? duration : null }); const resumeOffset = playback.session.transcoded ? 0 : playback.request.startOffsetSeconds ?? 0; if (resumeOffset > 0 && Number.isFinite(duration) && duration > resumeOffset && video.currentTime < resumeOffset) video.currentTime = resumeOffset; lastPlaybackPositionRef.current = currentPlaybackPosition(playback); setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onDurationChange={(event) => { const duration = event.currentTarget.duration; recordPlaybackDiagnostic('durationchange', { durationSeconds: Number.isFinite(duration) ? duration : null }); setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onTimeUpdate={handleVideoTimeUpdate}>
           </video>
           {activeSubtitleCue && <div aria-live="off" className="embedded-subtitle-overlay">{activeSubtitleCue.text}</div>}
           <div className="video-controls">{(playback.catchupProgram || playback.program.kind !== 'Live') && timelineDuration > 0 && <div className="playback-timeline"><span>{formatPlaybackTime(seekTarget ?? timelinePosition)}</span><input aria-label="Playback position" max={timelineDuration} min={0} onChange={(event) => setSeekTarget(Number(event.target.value))} onKeyUp={(event) => { if (event.key === 'Enter' || event.key.startsWith('Arrow')) seekPlayback(Number(event.currentTarget.value)) }} onPointerUp={(event) => seekPlayback(Number(event.currentTarget.value))} step={1} type="range" value={Math.max(0, Math.min(timelineDuration, seekTarget ?? timelinePosition))} /><span>{formatPlaybackTime(timelineDuration)}</span></div>}

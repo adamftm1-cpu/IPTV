@@ -19,6 +19,7 @@ const desktop: DesktopBridge = {
 	loadPlaybackSubtitle: (token: string, trackIndex: number, startOffsetSeconds: number): Promise<string> =>
 		ipcRenderer.invoke('playback:subtitle', token, trackIndex, startOffsetSeconds),
 	closePlayback: (token: string): Promise<void> => ipcRenderer.invoke('playback:close', token),
+	exportPlaybackDiagnostics: (contents: string): Promise<boolean> => ipcRenderer.invoke('diagnostics:export-playback', contents),
 	onPlayerPopoutClosed: (callback: () => void): (() => void) => {
 		const handleClosed = (): void => callback()
 		ipcRenderer.on('player-popout:closed', handleClosed)
