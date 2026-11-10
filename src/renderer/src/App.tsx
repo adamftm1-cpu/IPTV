@@ -64,6 +64,7 @@ const initialStartupProgress: StartupProgress = { live: 'pending', movie: 'pendi
 const RECENTLY_ADDED = '__recently_added__'
 const FAVORITES_STORAGE_KEY = 'signal-favorites-v1'
 const WATCH_PROGRESS_STORAGE_KEY = 'iptv-watch-progress-v1'
+const PROVIDER_STORAGE_MIGRATION_KEY = 'iptv-provider-storage-migrated-v1'
 const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone
 
 const navigation: { label: Section; icon: typeof Compass }[] = [
@@ -143,6 +144,34 @@ function guideSlots(programs: ProviderEpgProgram[], now: number): [ProviderEpgPr
   return [sorted[currentIndex], sorted[currentIndex + 1] ?? null, sorted[currentIndex + 2] ?? null]
 }
 
+function scopedStorageKey(key: string, scope: string): string {
+  return `${key}:${encodeURIComponent(scope)}`
+}
+
+function parseWatchProgress(value: string | null): WatchProgress[] {
+  if (!value) return []
+  const saved: unknown = JSON.parse(value)
+  return Array.isArray(saved) ? saved.filter((entry): entry is WatchProgress =>
+    Boolean(entry && typeof entry === 'object'
+      && (entry.kind === 'movie' || entry.kind === 'episode')
+      && typeof entry.parentId === 'string'
+      && typeof entry.mediaId === 'string'
+      && typeof entry.title === 'string'
+      && Number.isFinite(entry.positionSeconds)
+      && Number.isFinite(entry.durationSeconds)
+      && entry.positionSeconds > 0
+      && (entry.durationSeconds <= 0 || entry.positionSeconds < entry.durationSeconds - 20)),
+  ) : []
+}
+
+function parseFavoriteKeys(value: string | null): string[] {
+  if (!value) return []
+  const stored: unknown = JSON.parse(value)
+  return Array.isArray(stored)
+    ? stored.filter((key): key is string => typeof key === 'string' && /^(live|movie|series):\d+$/.test(key))
+    : []
+}
+
 function App(): JSX.Element {
   const [activeSection, setActiveSection] = useState<Section>('Discover')
   const [loginOpen, setLoginOpen] = useState(false)
@@ -191,43 +220,21 @@ function App(): JSX.Element {
   const [selectedSeries, setSelectedSeries] = useState<Program | null>(null)
   const [seriesEpisodes, setSeriesEpisodes] = useState<ProviderEpisode[]>([])
   const [seriesDescription, setSeriesDescription] = useState('')
-  const [watchProgress, setWatchProgress] = useState<WatchProgress[]>(() => {
-    try {
-      const saved: unknown = JSON.parse(window.localStorage.getItem(WATCH_PROGRESS_STORAGE_KEY) ?? '[]')
-      return Array.isArray(saved) ? saved.filter((entry): entry is WatchProgress =>
-        Boolean(entry && typeof entry === 'object'
-          && (entry.kind === 'movie' || entry.kind === 'episode')
-          && typeof entry.parentId === 'string'
-          && typeof entry.mediaId === 'string'
-          && typeof entry.title === 'string'
-          && Number.isFinite(entry.positionSeconds)
-          && Number.isFinite(entry.durationSeconds)
-          && entry.positionSeconds > 0
-          && (entry.durationSeconds <= 0 || entry.positionSeconds < entry.durationSeconds - 20)),
-      ) : []
-    } catch (error) {
-      console.error('Could not load saved watch progress:', error)
-      return []
-    }
-  })
+  const [watchProgress, setWatchProgress] = useState<WatchProgress[]>([])
   const watchProgressRef = useRef(watchProgress)
   const lastProgressSaveRef = useRef(0)
+  const providerStorageScope = providerStatus.connected && providerStatus.serverUrl && providerStatus.username
+    ? `${providerStatus.serverUrl}\u0000${providerStatus.username}`
+    : 'unlinked'
+  const providerStorageScopeRef = useRef(providerStorageScope)
+  providerStorageScopeRef.current = providerStorageScope
+  const [loadedStorageScope, setLoadedStorageScope] = useState<string | null>(null)
   const [pendingResume, setPendingResume] = useState<PendingResume | null>(null)
   const [selectedSeason, setSelectedSeason] = useState('')
   const [seriesLoading, setSeriesLoading] = useState(false)
   const [seriesError, setSeriesError] = useState('')
   const seriesRequestGenerationRef = useRef(0)
-  const [favoriteKeys, setFavoriteKeys] = useState<string[]>(() => {
-    try {
-      const stored: unknown = JSON.parse(window.localStorage.getItem(FAVORITES_STORAGE_KEY) ?? '[]')
-      return Array.isArray(stored)
-        ? stored.filter((key): key is string => typeof key === 'string' && /^(live|movie|series):\d+$/.test(key))
-        : []
-    } catch (error) {
-      console.error('Could not load saved favourites:', error)
-      return []
-    }
-  })
+  const [favoriteKeys, setFavoriteKeys] = useState<string[]>([])
   const [selectedCatchupChannel, setSelectedCatchupChannel] = useState<Program | null>(null)
   const [archivePrograms, setArchivePrograms] = useState<ProviderEpgProgram[]>([])
   const [archiveLoading, setArchiveLoading] = useState(false)
@@ -248,6 +255,11 @@ function App(): JSX.Element {
   const subtitleRefreshPendingRef = useRef(false)
   const mediaRecoveryAttempted = useRef(false)
   const playbackTokenRef = useRef<string | null>(null)
+  const playbackEpgRequestRef = useRef(0)
+  const stallTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const automaticStallRetriesRef = useRef(0)
+  const playbackStartedRef = useRef(false)
+  const [playbackBuffering, setPlaybackBuffering] = useState(false)
   const [isPlaying, setIsPlaying] = useState(false)
   const [retryingPlayback, setRetryingPlayback] = useState(false)
   const [isMuted, setIsMuted] = useState(false)
@@ -274,7 +286,10 @@ function App(): JSX.Element {
     watchProgressRef.current = next
     setWatchProgress(next)
     try {
-      window.localStorage.setItem(WATCH_PROGRESS_STORAGE_KEY, JSON.stringify(next))
+      window.localStorage.setItem(
+        scopedStorageKey(WATCH_PROGRESS_STORAGE_KEY, providerStorageScopeRef.current),
+        JSON.stringify(next),
+      )
     } catch (error) {
       console.error('Could not save watch progress:', error)
       setNotice('Watch progress could not be saved on this device.')
@@ -384,13 +399,56 @@ function App(): JSX.Element {
   }, [playback, isPlaying])
 
   useEffect(() => {
+    const progressKey = scopedStorageKey(WATCH_PROGRESS_STORAGE_KEY, providerStorageScope)
+    const favoritesKey = scopedStorageKey(FAVORITES_STORAGE_KEY, providerStorageScope)
     try {
-      window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favoriteKeys))
+      if (providerStatus.connected && window.localStorage.getItem(PROVIDER_STORAGE_MIGRATION_KEY) !== 'complete') {
+        if (window.localStorage.getItem(progressKey) === null) {
+          const legacyProgress = window.localStorage.getItem(WATCH_PROGRESS_STORAGE_KEY)
+          if (legacyProgress !== null) window.localStorage.setItem(progressKey, legacyProgress)
+        }
+        if (window.localStorage.getItem(favoritesKey) === null) {
+          const legacyFavorites = window.localStorage.getItem(FAVORITES_STORAGE_KEY)
+          if (legacyFavorites !== null) window.localStorage.setItem(favoritesKey, legacyFavorites)
+        }
+        window.localStorage.setItem(PROVIDER_STORAGE_MIGRATION_KEY, 'complete')
+      }
+      const progress = parseWatchProgress(window.localStorage.getItem(progressKey))
+      const favorites = parseFavoriteKeys(window.localStorage.getItem(favoritesKey))
+      watchProgressRef.current = progress
+      setWatchProgress(progress)
+      setFavoriteKeys(favorites)
+    } catch (error) {
+      console.error('Could not load provider-specific library data:', error)
+      watchProgressRef.current = []
+      setWatchProgress([])
+      setFavoriteKeys([])
+    }
+    setLoadedStorageScope(providerStorageScope)
+  }, [providerStorageScope, providerStatus.connected])
+
+  useEffect(() => {
+    if (loadedStorageScope !== providerStorageScope) return
+    try {
+      window.localStorage.setItem(
+        scopedStorageKey(WATCH_PROGRESS_STORAGE_KEY, providerStorageScope),
+        JSON.stringify(watchProgress),
+      )
+    } catch (error) {
+      console.error('Could not save watch progress:', error)
+      setNotice('Watch progress could not be saved on this device.')
+    }
+  }, [loadedStorageScope, providerStorageScope, watchProgress])
+
+  useEffect(() => {
+    if (loadedStorageScope !== providerStorageScope) return
+    try {
+      window.localStorage.setItem(scopedStorageKey(FAVORITES_STORAGE_KEY, providerStorageScope), JSON.stringify(favoriteKeys))
     } catch (error) {
       console.error('Could not save favourites:', error)
       setNotice('Favourites could not be saved on this device.')
     }
-  }, [favoriteKeys])
+  }, [favoriteKeys, loadedStorageScope, providerStorageScope])
 
   async function refreshCatalog(showStartupScreen = false): Promise<void> {
     setCatalogLoading(true)
@@ -458,6 +516,17 @@ function App(): JSX.Element {
   useEffect(() => {
     playbackTokenRef.current = playback?.session.token ?? null
   }, [playback])
+
+  useEffect(() => {
+    if (stallTimeoutRef.current) clearTimeout(stallTimeoutRef.current)
+    stallTimeoutRef.current = null
+    playbackStartedRef.current = false
+    setPlaybackBuffering(false)
+    return () => {
+      if (stallTimeoutRef.current) clearTimeout(stallTimeoutRef.current)
+      stallTimeoutRef.current = null
+    }
+  }, [playback?.session.token])
 
   useEffect(() => window.desktop.onPlayerPopoutClosed(() => {
     if (playerPopoutWindowRef.current) closePlaybackRef.current()
@@ -853,15 +922,26 @@ function App(): JSX.Element {
       : [...current, key])
   }
 
+  async function closePlaybackSession(token?: string | null): Promise<void> {
+    if (!token) return
+    try {
+      await window.desktop.closePlayback(token)
+    } catch {
+      // Ignore stale-session cleanup failures; the stream has already been retired or is timing out.
+    }
+  }
+
   function retryAudioTranscode(): void {
     if (!playback || playback.session.transcoded || audioFallbackAttempted.current) return
     audioFallbackAttempted.current = true
+    const previousToken = playback.session.token
     setPlaybackError('Retrying with compatible AAC audio…')
-    void window.desktop.openPlayback({ ...playback.request, forceAudioTranscode: true }).then((session) => {
-      if (playbackTokenRef.current !== playback.session.token) {
-        void window.desktop.closePlayback(session.token)
+    void window.desktop.openPlayback({ ...playback.request, forceAudioTranscode: true }).then(async (session) => {
+      if (playbackTokenRef.current !== previousToken) {
+        await closePlaybackSession(session.token)
         return
       }
+      await closePlaybackSession(previousToken)
       playbackTokenRef.current = session.token
       setPlayback((current) => current ? {
         ...current,
@@ -875,26 +955,79 @@ function App(): JSX.Element {
   }
 
   async function retryCurrentPlayback(): Promise<void> {
+    await reconnectCurrentPlayback(false)
+  }
+
+  async function reconnectCurrentPlayback(automatic: boolean): Promise<void> {
     if (!playback || retryingPlayback) return
     const originalToken = playback.session.token
+    const position = currentPlaybackPosition(playback)
+    const request = requestAtCurrentPosition(playback, position)
+    if (!automatic) automaticStallRetriesRef.current = 0
+    if (stallTimeoutRef.current) clearTimeout(stallTimeoutRef.current)
+    stallTimeoutRef.current = null
+    setPlaybackBuffering(false)
     setRetryingPlayback(true)
     setPlaybackError('Reconnecting to the provider stream…')
     try {
-      const session = await window.desktop.openPlayback(playback.request)
+      const session = await window.desktop.openPlayback(request)
       if (playbackTokenRef.current !== originalToken) {
-        await window.desktop.closePlayback(session.token)
+        await closePlaybackSession(session.token)
         return
       }
+      await closePlaybackSession(originalToken)
       playbackTokenRef.current = session.token
+      lastPlaybackPositionRef.current = position
       audioFallbackAttempted.current = false
       mediaRecoveryAttempted.current = false
-      setPlayback((current) => current ? { ...current, session } : current)
+      setPlayback((current) => current ? { ...current, session, request } : current)
       setPlaybackError('')
     } catch (error) {
       setPlaybackError(error instanceof Error ? error.message : 'Could not reconnect to this provider stream.')
     } finally {
       setRetryingPlayback(false)
     }
+  }
+
+  function handleVideoWaiting(): void {
+    const video = videoRef.current
+    if (!playbackStartedRef.current || !playback || !video || video.paused || stallTimeoutRef.current) return
+    const token = playback.session.token
+    setPlaybackBuffering(true)
+    setPlaybackError('Buffering stream…')
+    stallTimeoutRef.current = setTimeout(() => {
+      stallTimeoutRef.current = null
+      if (playbackTokenRef.current !== token || videoRef.current?.paused) {
+        setPlaybackBuffering(false)
+        return
+      }
+      if (automaticStallRetriesRef.current >= 2) {
+        setPlaybackBuffering(false)
+        setPlaybackError('The stream is still buffering. Check your connection or retry the stream.')
+        return
+      }
+      automaticStallRetriesRef.current += 1
+      void reconnectCurrentPlayback(true)
+    }, 20_000)
+  }
+
+  function handleVideoPlaying(): void {
+    if (stallTimeoutRef.current) clearTimeout(stallTimeoutRef.current)
+    stallTimeoutRef.current = null
+    playbackStartedRef.current = true
+    automaticStallRetriesRef.current = 0
+    setPlaybackBuffering(false)
+    setPlaybackError('')
+    setIsPlaying(true)
+  }
+
+  function handleVideoPause(): void {
+    playbackStartedRef.current = false
+    if (stallTimeoutRef.current) clearTimeout(stallTimeoutRef.current)
+    stallTimeoutRef.current = null
+    setPlaybackBuffering(false)
+    setIsPlaying(false)
+    if (playback) recordWatchProgress(playback, currentPlaybackPosition(playback), timelineDuration, true)
   }
 
   function handleVideoError(error: MediaError | null): void {
@@ -928,6 +1061,7 @@ function App(): JSX.Element {
   ): Promise<void> {
     const item = program.catalogItem
     if (!item) return
+    const guideRequestGeneration = ++playbackEpgRequestRef.current
     setPlaybackError('')
     setTrackStatus('')
     setTrackActionError('')
@@ -974,7 +1108,11 @@ function App(): JSX.Element {
         ...(startOffsetSeconds > 0 ? { startOffsetSeconds } : {}),
         ...(catchupProgram ? { startTimestamp: catchupProgram.startTimestamp, endTimestamp: catchupProgram.endTimestamp } : {}),
       }
+      const previousToken = playbackTokenRef.current
       const session = await window.desktop.openPlayback(request)
+      if (previousToken) {
+        await closePlaybackSession(previousToken)
+      }
       playbackTokenRef.current = session.token
       lastPlaybackPositionRef.current = startOffsetSeconds
       setPlayback({ session, program, request, episode, catchupProgram, movieInfo })
@@ -988,11 +1126,20 @@ function App(): JSX.Element {
           setEpgLoading(false)
         } else {
           void window.desktop.loadChannelEpg(item.id).then((epg) => {
-            setChannelEpg(epg)
-            cacheChannelEpg(item.id, epg)
+            if (guideRequestGeneration === playbackEpgRequestRef.current
+              && playbackTokenRef.current === session.token) {
+              cacheChannelEpg(item.id, epg)
+              setChannelEpg(epg)
+            }
           }).catch((error: unknown) => {
-            setEpgError(error instanceof Error ? error.message : 'Channel guide information is unavailable.')
-          }).finally(() => setEpgLoading(false))
+            if (guideRequestGeneration === playbackEpgRequestRef.current
+              && playbackTokenRef.current === session.token) {
+              setEpgError(error instanceof Error ? error.message : 'Channel guide information is unavailable.')
+            }
+          }).finally(() => {
+            if (guideRequestGeneration === playbackEpgRequestRef.current
+              && playbackTokenRef.current === session.token) setEpgLoading(false)
+          })
         }
       }
     } catch (error) {
@@ -1128,11 +1275,13 @@ function App(): JSX.Element {
       recordWatchProgress(playback, position, timelineDuration, true)
       videoRef.current?.pause()
       const request = requestAtCurrentPosition(playback, position)
+      const previousToken = playback.session.token
       const session = await window.desktop.openPlayback(request)
       if (popup.closed || playerPopoutWindowRef.current !== popup) {
-        await window.desktop.closePlayback(session.token)
+        await closePlaybackSession(session.token)
         return
       }
+      await closePlaybackSession(previousToken)
       playbackTokenRef.current = session.token
       lastPlaybackPositionRef.current = position
       setVideoClock({ current: 0, duration: session.durationSeconds || request.durationSeconds || 0 })
@@ -1160,11 +1309,13 @@ function App(): JSX.Element {
     const request = requestAtCurrentPosition(playback, position)
     let returnedToMain = false
     try {
+      const previousToken = playback.session.token
       const session = await window.desktop.openPlayback(request)
       if (playerPopoutWindowRef.current !== popup) {
-        await window.desktop.closePlayback(session.token)
+        await closePlaybackSession(session.token)
         return
       }
+      await closePlaybackSession(previousToken)
       playbackTokenRef.current = session.token
       lastPlaybackPositionRef.current = position
       setVideoClock({ current: 0, duration: session.durationSeconds || request.durationSeconds || 0 })
@@ -1192,6 +1343,7 @@ function App(): JSX.Element {
   }
 
   function closePlayback(): void {
+    playbackEpgRequestRef.current += 1
     subtitleRequestGenerationRef.current += 1
     subtitleRefreshPendingRef.current = false
     subtitleWindowStartRef.current = 0
@@ -1688,11 +1840,11 @@ function App(): JSX.Element {
         ['live', 'Live TV', 'All live channels'],
         ['movie', 'Movies', 'All movies'],
         ['series', 'Series', 'All series'],
-        ['epg', 'EPG data', 'First channel programme guide'],
+        ['epg', 'EPG data', 'Channel programme guide'],
       ] as [ProviderLoadPhase, string, string][]).map(([phase, title, description]) => {
         const status = startupProgress[phase]
         const error = phase === 'movie' ? catalog?.errors.movies : catalog?.errors[phase]
-        return <div className={`startup-step ${status}`} key={phase}><span className="startup-step-icon">{status === 'complete' || status === 'skipped' ? <Check size={15} /> : status === 'loading' ? <RotateCw size={15} className="spin-icon" /> : status === 'error' ? <X size={15} /> : <span />}</span><span className="startup-step-copy"><strong>{title}</strong><small>{status === 'error' ? error ?? 'Provider did not return this data.' : status === 'complete' ? description + ' ready' : status === 'skipped' ? 'No channel in first category' : description}</small></span><span className="startup-step-state">{status === 'complete' || status === 'skipped' ? 'READY' : status === 'error' ? 'SKIPPED' : status === 'loading' ? 'LOADING' : 'QUEUED'}</span></div>
+        return <div className={`startup-step ${status}`} key={phase}><span className="startup-step-icon">{status === 'complete' || status === 'skipped' ? <Check size={15} /> : status === 'loading' ? <RotateCw size={15} className="spin-icon" /> : status === 'error' ? <X size={15} /> : <span />}</span><span className="startup-step-copy"><strong>{title}</strong><small>{status === 'error' ? error ?? 'Provider did not return this data.' : status === 'complete' ? description + ' ready' : status === 'skipped' ? 'No channel available' : description}</small></span><span className="startup-step-state">{status === 'complete' || status === 'skipped' ? 'READY' : status === 'error' ? 'SKIPPED' : status === 'loading' ? 'LOADING' : 'QUEUED'}</span></div>
       })}</div></section></div>}
 
       {selectedSeries && <div className="series-backdrop" onClick={closeSeriesDialog} role="presentation"><section className="series-modal" onClick={(event) => event.stopPropagation()} aria-labelledby="series-title" aria-modal="true" role="dialog">
@@ -1713,7 +1865,7 @@ function App(): JSX.Element {
       {playback && createPortal(<div className={`player-backdrop${playerPopoutDocument ? ' player-popout-backdrop' : ''}`} role="presentation"><section className="player-window" onClick={(event) => event.stopPropagation()} aria-labelledby="player-title" aria-modal="true" role="dialog">
         <header className="player-heading"><div><p className="eyebrow">{playback.program.kind === 'Live' ? 'LIVE CHANNEL' : playback.episode ? `SERIES · SEASON ${playback.episode.season}` : playback.program.kind.toUpperCase()}</p><h2 id="player-title">{playback.program.title}{playback.episode ? ` · ${playback.episode.title}` : ''}</h2></div><div className="player-heading-actions"><button className="icon-button" onClick={() => playerPopoutDocument ? void returnPlayerToMain() : void popOutPlayer()} type="button" aria-label={playerPopoutDocument ? 'Return player to main app' : 'Pop player out into a separate window'} title={playerPopoutDocument ? 'Return to app' : 'Pop out player'}>{playerPopoutDocument ? <PanelsTopLeft size={18} /> : <PictureInPicture2 size={18} />}</button><button className="icon-button" onClick={closePlayback} type="button" aria-label="Close player"><X size={19} /></button></div></header>
         <div className="player-layout"><div className="video-column"><div className={`video-frame${controlsVisible ? '' : ' controls-hidden'}`} onPointerMove={revealVideoControls} onPointerEnter={revealVideoControls} onFocusCapture={revealVideoControls} onKeyDown={revealVideoControls} ref={videoFrameRef}>
-          <video autoPlay playsInline ref={videoRef} onPlay={() => setIsPlaying(true)} onPause={(event) => { setIsPlaying(false); if (playback) recordWatchProgress(playback, currentPlaybackPosition(playback), timelineDuration, true) }} onEnded={() => { if (playback?.episode || playback?.program.kind === 'Movie') removeWatchProgress(`${playback.episode ? 'episode' : 'movie'}:${playback.episode?.id ?? playback.program.catalogItem?.id}`) }} onVolumeChange={(event) => { setIsMuted(event.currentTarget.muted); setVideoVolume(event.currentTarget.volume) }} onError={(event) => handleVideoError(event.currentTarget.error)} onCanPlay={() => setPlaybackError('')} onLoadedMetadata={(event) => { const video = event.currentTarget; const duration = video.duration; const resumeOffset = playback.session.transcoded ? 0 : playback.request.startOffsetSeconds ?? 0; if (resumeOffset > 0 && Number.isFinite(duration) && duration > resumeOffset && video.currentTime < resumeOffset) video.currentTime = resumeOffset; lastPlaybackPositionRef.current = currentPlaybackPosition(playback); setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onDurationChange={(event) => { const duration = event.currentTarget.duration; setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onTimeUpdate={handleVideoTimeUpdate}>
+          <video autoPlay playsInline ref={videoRef} onPlay={() => { playbackStartedRef.current = true; setIsPlaying(true) }} onPlaying={handleVideoPlaying} onWaiting={handleVideoWaiting} onStalled={handleVideoWaiting} onPause={handleVideoPause} onEnded={() => { if (playback?.episode || playback?.program.kind === 'Movie') removeWatchProgress(`${playback.episode ? 'episode' : 'movie'}:${playback.episode?.id ?? playback.program.catalogItem?.id}`) }} onVolumeChange={(event) => { setIsMuted(event.currentTarget.muted); setVideoVolume(event.currentTarget.volume) }} onError={(event) => handleVideoError(event.currentTarget.error)} onCanPlay={() => { if (!playbackBuffering) setPlaybackError('') }} onLoadedMetadata={(event) => { const video = event.currentTarget; const duration = video.duration; const resumeOffset = playback.session.transcoded ? 0 : playback.request.startOffsetSeconds ?? 0; if (resumeOffset > 0 && Number.isFinite(duration) && duration > resumeOffset && video.currentTime < resumeOffset) video.currentTime = resumeOffset; lastPlaybackPositionRef.current = currentPlaybackPosition(playback); setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onDurationChange={(event) => { const duration = event.currentTarget.duration; setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onTimeUpdate={handleVideoTimeUpdate}>
           </video>
           {activeSubtitleCue && <div aria-live="off" className="embedded-subtitle-overlay">{activeSubtitleCue.text}</div>}
           <div className="video-controls">{(playback.catchupProgram || playback.program.kind !== 'Live') && timelineDuration > 0 && <div className="playback-timeline"><span>{formatPlaybackTime(seekTarget ?? timelinePosition)}</span><input aria-label="Playback position" max={timelineDuration} min={0} onChange={(event) => setSeekTarget(Number(event.target.value))} onKeyUp={(event) => { if (event.key === 'Enter' || event.key.startsWith('Arrow')) seekPlayback(Number(event.currentTarget.value)) }} onPointerUp={(event) => seekPlayback(Number(event.currentTarget.value))} step={1} type="range" value={Math.max(0, Math.min(timelineDuration, seekTarget ?? timelinePosition))} /><span>{formatPlaybackTime(timelineDuration)}</span></div>}

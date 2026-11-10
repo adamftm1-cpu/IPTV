@@ -373,7 +373,7 @@ export async function loadStartupCatalog(onProgress: (progress: ProviderLoadProg
       onProgress({ phase: 'epg', status: 'error', message: epgError })
     }
   } else {
-    onProgress({ phase: 'epg', status: 'skipped', message: 'No channel in the first live category' })
+    onProgress({ phase: 'epg', status: 'skipped', message: 'No live channel available' })
   }
 
   return {
