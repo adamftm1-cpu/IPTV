@@ -4,13 +4,17 @@ import { randomBytes } from 'node:crypto'
 import { posix } from 'node:path'
 import { Readable } from 'node:stream'
 import ffmpegPath from 'ffmpeg-static'
-import { SUBTITLE_WINDOW_SECONDS, type PlaybackMediaDetails, type PlaybackRequest, type PlaybackSession, type PlaybackTrack } from '../shared/provider'
+import { SUBTITLE_WINDOW_SECONDS, type PlaybackDiagnosticEntry, type PlaybackMediaDetails, type PlaybackRequest, type PlaybackSession, type PlaybackTrack } from '../shared/provider'
 import { loadChannelArchiveEpg, loadChannelEpg, loadSeriesEpisodes } from './provider'
 import { readProviderCredentials } from './provider'
 
 interface StreamSession {
   upstreamUrl: URL
   streamPathPrefix: string
+  kind: PlaybackRequest['kind']
+  extension: string
+  createdAt: number
+  diagnostics: PlaybackDiagnosticEntry[]
   transcodeMode: 'full' | 'audio' | null
   startOffsetSeconds: number
   durationSeconds: number
@@ -23,8 +27,10 @@ interface StreamSession {
 }
 
 const sessions = new Map<string, StreamSession>()
+const closedSessionDiagnostics = new Map<string, PlaybackDiagnosticEntry[]>()
 const transcodeExtensions = new Set(['mkv', 'avi', 'flv', 'wmv', 'mov'])
 const textSubtitleCodecs = new Set(['ass', 'ssa', 'subrip', 'srt', 'mov_text', 'webvtt', 'text'])
+const MAX_SESSION_DIAGNOSTICS = 2000
 
 protocol.registerSchemesAsPrivileged([{
   scheme: 'signal-stream',
@@ -71,6 +77,43 @@ function resolveFfmpegPath(): string | null {
   return app.isPackaged ? ffmpegPath.replace('app.asar', 'app.asar.unpacked') : ffmpegPath
 }
 
+function recordSessionDiagnostic(
+  session: StreamSession,
+  event: string,
+  details?: Record<string, string | number | boolean | null>,
+): void {
+  session.diagnostics.push({
+    timestamp: new Date().toISOString(),
+    elapsedMs: Date.now() - session.createdAt,
+    event,
+    details: {
+      kind: session.kind,
+      format: session.extension,
+      transcoded: session.transcodeMode !== null,
+      ...details,
+    },
+  })
+  if (session.diagnostics.length > MAX_SESSION_DIAGNOSTICS) session.diagnostics.shift()
+}
+
+function redactDiagnosticText(text: string, upstreamUrl: URL): string {
+  const sourceUrl = new URL(upstreamUrl)
+  sourceUrl.search = ''
+  const sourcePrefix = `${sourceUrl.origin}${sourceUrl.pathname}`
+  let redacted = text.split(sourcePrefix).join(`${sourceUrl.origin}/[redacted-stream-path]`)
+  redacted = redacted.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+    try {
+      const url = new URL(match)
+      return `${url.protocol}//${url.hostname}${url.port ? `:${url.port}` : ''}/[redacted-path]`
+    } catch {
+      return '[redacted-url]'
+    }
+  })
+  redacted = redacted.replace(/([?&](?:username|password|token|auth|key|apikey)=)[^&\s"'<>]*/gi, '$1[redacted]')
+  redacted = redacted.replace(/\/(live|movie|series|timeshift)\/[^/\s]+\/[^/\s]+/gi, '/$1/[redacted]/[redacted]')
+  return redacted.slice(0, 8000)
+}
+
 async function startTranscode(session: StreamSession): Promise<Response> {
   const executable = resolveFfmpegPath()
   if (!executable) return new Response('MKV transcoding is unavailable.', { status: 501, headers: corsHeaders() })
@@ -87,16 +130,42 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     '-i', session.upstreamUrl.href,
     '-map', '0:v:0?', ...audioMap,
     ...codecArguments, '-f', 'mpegts', 'pipe:1',
-  ], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+  ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
   session.transcoder = transcoder
+  const startedAt = Date.now()
+  let stderr = ''
+  let outputBytes = 0
+  transcoder.stderr?.on('data', (chunk: Buffer) => {
+    if (stderr.length < 16 * 1024) stderr += chunk.toString('utf8').slice(0, 16 * 1024 - stderr.length)
+  })
+  transcoder.stdout?.on('close', () => {
+    recordSessionDiagnostic(session, 'transcode-output-closed', {
+      outputBytes,
+      elapsedMs: Date.now() - startedAt,
+    })
+  })
+  transcoder.once('close', (code, signal) => {
+    recordSessionDiagnostic(session, 'transcode-process-closed', {
+      exitCode: code,
+      signal,
+      outputBytes,
+      elapsedMs: Date.now() - startedAt,
+      stderr: redactDiagnosticText(stderr, session.upstreamUrl),
+    })
+    if (session.transcoder === transcoder) session.transcoder = undefined
+  })
   let processStarted = false
   let resolveStartup: (started: boolean) => void = () => {}
   const startup = new Promise<boolean>((resolve) => { resolveStartup = resolve })
   transcoder.once('spawn', () => {
     processStarted = true
+    recordSessionDiagnostic(session, 'transcode-process-started', { elapsedMs: Date.now() - startedAt })
     resolveStartup(true)
   })
   transcoder.on('error', () => {
+    recordSessionDiagnostic(session, 'transcode-process-error', {
+      stderr: redactDiagnosticText(stderr, session.upstreamUrl),
+    })
     if (!processStarted) {
       resolveStartup(false)
       return
@@ -112,7 +181,14 @@ async function startTranscode(session: StreamSession): Promise<Response> {
   const headers = corsHeaders()
   headers.set('Content-Type', 'video/mp2t')
   headers.set('Cache-Control', 'no-store')
-  return new Response(Readable.toWeb(transcoder.stdout!) as ReadableStream<Uint8Array>, { headers })
+  const body = Readable.toWeb(transcoder.stdout!) as ReadableStream<Uint8Array>
+  const measuredBody = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      outputBytes += chunk.byteLength
+      controller.enqueue(chunk)
+    },
+  }))
+  return new Response(measuredBody, { headers })
 }
 
 function discoverTracks(url: URL, activeProcesses?: Set<ChildProcess>): Promise<{ tracks: PlaybackTrack[]; mediaDetails?: PlaybackMediaDetails; error?: string }> {
@@ -192,21 +268,62 @@ export function registerPlaybackProtocol(): void {
       : session.upstreamUrl
 
     try {
-      if (session.transcodeMode) return await startTranscode(session)
+      if (session.transcodeMode) {
+        recordSessionDiagnostic(session, 'transcode-request-received')
+        return await startTranscode(session)
+      }
       const headers = new Headers()
       const range = request.headers.get('range')
       if (range) headers.set('Range', range)
+      const requestStartedAt = Date.now()
       const upstream = await net.fetch(upstreamUrl.href, { method: request.method, headers, redirect: 'follow' })
       const responseHeaders = new Headers(upstream.headers)
       corsHeaders().forEach((value, name) => responseHeaders.set(name, value))
+      recordSessionDiagnostic(session, 'provider-response', {
+        status: upstream.status,
+        ok: upstream.ok,
+        method: request.method,
+        providerHost: session.upstreamUrl.hostname,
+        contentType: upstream.headers.get('content-type'),
+        contentLength: Number(upstream.headers.get('content-length')) || null,
+        contentRange: upstream.headers.get('content-range'),
+        elapsedMs: Date.now() - requestStartedAt,
+        manifest: upstream.headers.get('content-type')?.toLowerCase().includes('mpegurl')
+          || upstreamUrl.pathname.toLowerCase().endsWith('.m3u8'),
+      })
 
       if (upstream.headers.get('content-type')?.toLowerCase().includes('mpegurl') || upstreamUrl.pathname.toLowerCase().endsWith('.m3u8')) {
-        const body = rewriteManifest(await upstream.text(), new URL(upstream.url || upstreamUrl), token!, session.streamPathPrefix)
+        const manifest = await upstream.text()
+        recordSessionDiagnostic(session, 'provider-manifest-read', {
+          byteLength: Buffer.byteLength(manifest, 'utf8'),
+          elapsedMs: Date.now() - requestStartedAt,
+        })
+        const body = rewriteManifest(manifest, new URL(upstream.url || upstreamUrl), token!, session.streamPathPrefix)
         return new Response(body, { status: upstream.status, headers: responseHeaders })
       }
 
-      return new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers: responseHeaders })
-    } catch {
+      if (request.method === 'HEAD' || !upstream.body) {
+        return new Response(null, { status: upstream.status, headers: responseHeaders })
+      }
+      let outputBytes = 0
+      const observedBody = upstream.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          outputBytes += chunk.byteLength
+          controller.enqueue(chunk)
+        },
+        flush() {
+          recordSessionDiagnostic(session, 'provider-stream-complete', {
+            outputBytes,
+            elapsedMs: Date.now() - requestStartedAt,
+          })
+        },
+      }))
+      return new Response(observedBody, { status: upstream.status, headers: responseHeaders })
+    } catch (error) {
+      recordSessionDiagnostic(session, 'provider-request-failed', {
+        providerHost: session.upstreamUrl.hostname,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      })
       return new Response('Could not read the provider stream.', { status: 502, headers: corsHeaders() })
     }
   })
@@ -271,6 +388,10 @@ export async function openPlayback(input: unknown): Promise<PlaybackSession> {
   sessions.set(token, {
     upstreamUrl,
     streamPathPrefix,
+    kind: request.kind,
+    extension,
+    createdAt: Date.now(),
+    diagnostics: [],
     transcodeMode,
     startOffsetSeconds,
     durationSeconds,
@@ -278,6 +399,13 @@ export async function openPlayback(input: unknown): Promise<PlaybackSession> {
     auxiliaryProcesses: new Set(),
     tracks: selectedAudioTrackDiscovery?.tracks ?? [],
     trackDiscoveryComplete: selectedAudioTrackDiscovery !== null,
+  })
+  const session = sessions.get(token)!
+  recordSessionDiagnostic(session, 'session-created', {
+    providerHost: upstreamUrl.hostname,
+    transcodeMode,
+    startOffsetSeconds,
+    requestedAudioTrack: request.audioTrackIndex ?? null,
   })
 
   return {
@@ -304,6 +432,11 @@ export async function loadPlaybackTracks(token: string): Promise<{ tracks: Playb
   session.trackDiscoveryError = result.error
   session.trackDiscoveryComplete = true
   return result
+}
+
+export function getPlaybackDiagnostics(token: string): PlaybackDiagnosticEntry[] {
+  const session = sessions.get(token)
+  return [...(session?.diagnostics ?? closedSessionDiagnostics.get(token) ?? [])]
 }
 
 export async function loadPlaybackSubtitle(token: string, trackIndex: number, startOffsetSeconds: number): Promise<string> {
@@ -393,6 +526,14 @@ function formatProviderTime(timestamp: number, timezone = 'UTC'): string {
 
 export function closePlayback(token: string): void {
   const session = sessions.get(token)
+  if (session) {
+    closedSessionDiagnostics.set(token, session.diagnostics)
+    while (closedSessionDiagnostics.size > 20) {
+      const oldestToken = closedSessionDiagnostics.keys().next().value
+      if (oldestToken === undefined) break
+      closedSessionDiagnostics.delete(oldestToken)
+    }
+  }
   session?.transcoder?.kill()
   session?.auxiliaryProcesses.forEach((process) => process.kill())
   sessions.delete(token)

@@ -3,7 +3,7 @@ import { writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { connectProvider, disconnectProvider, getProviderStatus, loadStartupCatalog, loadVodInfo } from './provider'
-import { closePlayback, loadChannelArchiveEpg, loadChannelEpg, loadPlaybackSubtitle, loadPlaybackTracks, loadSeriesEpisodes, openPlayback, registerPlaybackProtocol } from './playback'
+import { closePlayback, getPlaybackDiagnostics, loadChannelArchiveEpg, loadChannelEpg, loadPlaybackSubtitle, loadPlaybackTracks, loadSeriesEpisodes, openPlayback, registerPlaybackProtocol } from './playback'
 
 const currentDirectory = dirname(fileURLToPath(import.meta.url))
 
@@ -71,6 +71,7 @@ app.whenReady().then(() => {
   ipcMain.handle('playback:subtitle', (_event, token: string, trackIndex: number, startOffsetSeconds: number) =>
     loadPlaybackSubtitle(token, trackIndex, startOffsetSeconds))
   ipcMain.handle('playback:close', (_event, token: string) => closePlayback(token))
+  ipcMain.handle('playback:diagnostics', (_event, token: string) => getPlaybackDiagnostics(token))
   ipcMain.handle('diagnostics:export-playback', async (event, contents: unknown): Promise<boolean> => {
     if (typeof contents !== 'string' || Buffer.byteLength(contents, 'utf8') > 10 * 1024 * 1024) {
       throw new Error('Playback diagnostics are invalid or exceed the 10 MB export limit.')

@@ -161,6 +161,7 @@ export interface DesktopBridge {
   loadPlaybackTracks(token: string): Promise<PlaybackTrackDiscovery>
   loadPlaybackSubtitle(token: string, trackIndex: number, startOffsetSeconds: number): Promise<string>
   closePlayback(token: string): Promise<void>
+  getPlaybackDiagnostics(token: string): Promise<PlaybackDiagnosticEntry[]>
   exportPlaybackDiagnostics(contents: string): Promise<boolean>
   onPlayerPopoutClosed(callback: () => void): () => void
   loadChannelEpg(streamId: string): Promise<ProviderEpgProgram[]>

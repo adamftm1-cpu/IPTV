@@ -259,6 +259,7 @@ function App(): JSX.Element {
   const playbackTokenRef = useRef<string | null>(null)
   const playbackEpgRequestRef = useRef(0)
   const playbackDiagnosticsRef = useRef<PlaybackDiagnosticEntry[]>([])
+  const playbackDiagnosticTokensRef = useRef<string[]>([])
   const playbackDiagnosticsStartedAtRef = useRef(Date.now())
   const playbackDiagnosticsDroppedRef = useRef(0)
   const [diagnosticExporting, setDiagnosticExporting] = useState(false)
@@ -323,16 +324,28 @@ function App(): JSX.Element {
     if (playbackDiagnosticsRef.current.length === 0 || diagnosticExporting) return
     setDiagnosticExporting(true)
     try {
+      const currentToken = activePlaybackRef.current?.session.token
+      const tokens = [...new Set([
+        ...playbackDiagnosticTokensRef.current,
+        ...(currentToken ? [currentToken] : []),
+      ])]
+      const backendEntries = (await Promise.all(tokens.map((token) =>
+        window.desktop.getPlaybackDiagnostics(token),
+      ))).flat()
+      const entries = [...playbackDiagnosticsRef.current, ...backendEntries]
+        .sort((left, right) => left.timestamp.localeCompare(right.timestamp))
       const contents = JSON.stringify({
         application: 'IPTV',
-        schemaVersion: 1,
+        schemaVersion: 2,
         exportedAt: new Date().toISOString(),
         sampleIntervalMs: 1000,
-        maxEntries: PLAYBACK_DIAGNOSTIC_LIMIT,
+        maxRendererEntries: PLAYBACK_DIAGNOSTIC_LIMIT,
+        maxBackendEntriesPerSession: 2000,
         droppedEntryCount: playbackDiagnosticsDroppedRef.current,
         credentialsIncluded: false,
-        streamUrlsIncluded: false,
-        entries: playbackDiagnosticsRef.current,
+        fullStreamUrlsIncluded: false,
+        providerDataIncluded: 'Response status, media headers, byte counts, FFmpeg diagnostics; response bodies excluded',
+        entries,
       }, null, 2)
       const saved = await window.desktop.exportPlaybackDiagnostics(contents)
       if (saved) setNotice('Playback diagnostics exported. Review the file before sharing it.')
@@ -593,6 +606,10 @@ function App(): JSX.Element {
 
   useEffect(() => {
     if (!playback) return
+    playbackDiagnosticTokensRef.current = [
+      ...playbackDiagnosticTokensRef.current.filter((token) => token !== playback.session.token),
+      playback.session.token,
+    ].slice(-20)
     recordPlaybackDiagnostic('playback-session-active')
     const sampler = setInterval(() => recordPlaybackDiagnostic('sample'), 1000)
     return () => clearInterval(sampler)

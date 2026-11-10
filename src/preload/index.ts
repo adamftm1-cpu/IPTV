@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { DesktopBridge, PlaybackRequest, PlaybackSession, PlaybackTrackDiscovery, ProviderCatalog, ProviderCredentials, ProviderEpgProgram, ProviderLoadProgress, ProviderMediaInfo, ProviderSeriesInfo, ProviderStatus } from '../shared/provider'
+import type { DesktopBridge, PlaybackDiagnosticEntry, PlaybackRequest, PlaybackSession, PlaybackTrackDiscovery, ProviderCatalog, ProviderCredentials, ProviderEpgProgram, ProviderLoadProgress, ProviderMediaInfo, ProviderSeriesInfo, ProviderStatus } from '../shared/provider'
 
 const desktop: DesktopBridge = {
 	connectProvider: (credentials: ProviderCredentials): Promise<ProviderStatus> =>
@@ -19,6 +19,8 @@ const desktop: DesktopBridge = {
 	loadPlaybackSubtitle: (token: string, trackIndex: number, startOffsetSeconds: number): Promise<string> =>
 		ipcRenderer.invoke('playback:subtitle', token, trackIndex, startOffsetSeconds),
 	closePlayback: (token: string): Promise<void> => ipcRenderer.invoke('playback:close', token),
+	getPlaybackDiagnostics: (token: string): Promise<PlaybackDiagnosticEntry[]> =>
+		ipcRenderer.invoke('playback:diagnostics', token),
 	exportPlaybackDiagnostics: (contents: string): Promise<boolean> => ipcRenderer.invoke('diagnostics:export-playback', contents),
 	onPlayerPopoutClosed: (callback: () => void): (() => void) => {
 		const handleClosed = (): void => callback()
