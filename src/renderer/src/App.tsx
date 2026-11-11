@@ -753,6 +753,12 @@ function App(): JSX.Element {
             enableWorker: true,
             enableStashBuffer: !isLive,
             ...(!isLive ? { stashInitialSize: 1024 * 1024 } : {}),
+            ...(playback.session.transcodeMode ? {
+              lazyLoad: false,
+              autoCleanupSourceBuffer: true,
+              autoCleanupMaxBackwardDuration: 180,
+              autoCleanupMinBackwardDuration: 120,
+            } : {}),
           },
         )
         transportStream.on(mpegts.Events.ERROR, (type) => {
@@ -1195,6 +1201,31 @@ function App(): JSX.Element {
     setPlaybackBuffering(false)
     setIsPlaying(false)
     if (playback) recordWatchProgress(playback, currentPlaybackPosition(playback), timelineDuration, true)
+  }
+
+  function handleVideoEnded(): void {
+    if (!playback) return
+    recordPlaybackDiagnostic('ended')
+    const token = playback.session.token
+    const progressKey = `${playback.episode ? 'episode' : 'movie'}:${playback.episode?.id ?? playback.program.catalogItem?.id}`
+    if (!playback.episode && playback.program.kind !== 'Movie') return
+    if (!playback.session.transcodeMode) {
+      removeWatchProgress(progressKey)
+      return
+    }
+    void window.desktop.getPlaybackDiagnostics(token).then((entries) => {
+      if (playbackTokenRef.current !== token) return
+      if (entries.some((entry) => entry.event === 'transcode-input-truncated')) {
+        setPlaybackError('The provider stream ended before the movie finished. Check the source or retry from your last position.')
+      } else {
+        removeWatchProgress(progressKey)
+      }
+    }).catch((error: unknown) => {
+      recordPlaybackDiagnostic('transcode-completion-check-failed', {
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      })
+      setPlaybackError('Could not verify whether the provider stream finished. Retry the stream if the movie stopped early.')
+    })
   }
 
   function handleVideoError(error: MediaError | null): void {
@@ -2052,7 +2083,7 @@ function App(): JSX.Element {
       {playback && createPortal(<div className={`player-backdrop${playerPopoutDocument ? ' player-popout-backdrop' : ''}`} role="presentation"><section className="player-window" onClick={(event) => event.stopPropagation()} aria-labelledby="player-title" aria-modal="true" role="dialog">
         <header className="player-heading"><div><p className="eyebrow">{playback.program.kind === 'Live' ? 'LIVE CHANNEL' : playback.episode ? `SERIES · SEASON ${playback.episode.season}` : playback.program.kind.toUpperCase()}</p><h2 id="player-title">{playback.program.title}{playback.episode ? ` · ${playback.episode.title}` : ''}</h2></div><div className="player-heading-actions"><button className="icon-button" disabled={diagnosticExporting} onClick={() => void exportPlaybackDiagnostics()} type="button" aria-label="Export playback diagnostics" title="Export playback diagnostics"><Download size={18} /></button><button className="icon-button" onClick={() => playerPopoutDocument ? void returnPlayerToMain() : void popOutPlayer()} type="button" aria-label={playerPopoutDocument ? 'Return player to main app' : 'Pop player out into a separate window'} title={playerPopoutDocument ? 'Return to app' : 'Pop out player'}>{playerPopoutDocument ? <PanelsTopLeft size={18} /> : <PictureInPicture2 size={18} />}</button><button className="icon-button" onClick={closePlayback} type="button" aria-label="Close player"><X size={19} /></button></div></header>
         <div className="player-layout"><div className="video-column"><div className={`video-frame${controlsVisible ? '' : ' controls-hidden'}`} onPointerMove={revealVideoControls} onPointerEnter={revealVideoControls} onFocusCapture={revealVideoControls} onKeyDown={revealVideoControls} ref={videoFrameRef}>
-          <video autoPlay playsInline ref={videoRef} onLoadStart={() => recordPlaybackDiagnostic('loadstart')} onLoadedData={() => recordPlaybackDiagnostic('loadeddata')} onPlay={() => { recordPlaybackDiagnostic('play'); playbackStartedRef.current = true; setIsPlaying(true) }} onPlaying={handleVideoPlaying} onWaiting={handleVideoWaiting} onStalled={handleVideoWaiting} onPause={handleVideoPause} onEnded={() => { recordPlaybackDiagnostic('ended'); if (playback?.episode || playback?.program.kind === 'Movie') removeWatchProgress(`${playback.episode ? 'episode' : 'movie'}:${playback.episode?.id ?? playback.program.catalogItem?.id}`) }} onAbort={() => recordPlaybackDiagnostic('abort')} onEmptied={() => recordPlaybackDiagnostic('emptied')} onSeeking={() => recordPlaybackDiagnostic('seeking')} onSeeked={() => recordPlaybackDiagnostic('seeked')} onVolumeChange={(event) => { setIsMuted(event.currentTarget.muted); setVideoVolume(event.currentTarget.volume) }} onError={(event) => handleVideoError(event.currentTarget.error)} onCanPlay={() => { recordPlaybackDiagnostic('canplay'); if (!playbackBuffering) setPlaybackError('') }} onLoadedMetadata={(event) => { const video = event.currentTarget; const duration = video.duration; recordPlaybackDiagnostic('loadedmetadata', { durationSeconds: Number.isFinite(duration) ? duration : null }); const resumeOffset = playback.session.transcoded ? 0 : playback.request.startOffsetSeconds ?? 0; if (resumeOffset > 0 && Number.isFinite(duration) && duration > resumeOffset && video.currentTime < resumeOffset) video.currentTime = resumeOffset; lastPlaybackPositionRef.current = currentPlaybackPosition(playback); setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onDurationChange={(event) => { const duration = event.currentTarget.duration; recordPlaybackDiagnostic('durationchange', { durationSeconds: Number.isFinite(duration) ? duration : null }); setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onTimeUpdate={handleVideoTimeUpdate}>
+          <video autoPlay playsInline ref={videoRef} onLoadStart={() => recordPlaybackDiagnostic('loadstart')} onLoadedData={() => recordPlaybackDiagnostic('loadeddata')} onPlay={() => { recordPlaybackDiagnostic('play'); playbackStartedRef.current = true; setIsPlaying(true) }} onPlaying={handleVideoPlaying} onWaiting={handleVideoWaiting} onStalled={handleVideoWaiting} onPause={handleVideoPause} onEnded={handleVideoEnded} onAbort={() => recordPlaybackDiagnostic('abort')} onEmptied={() => recordPlaybackDiagnostic('emptied')} onSeeking={() => recordPlaybackDiagnostic('seeking')} onSeeked={() => recordPlaybackDiagnostic('seeked')} onVolumeChange={(event) => { setIsMuted(event.currentTarget.muted); setVideoVolume(event.currentTarget.volume) }} onError={(event) => handleVideoError(event.currentTarget.error)} onCanPlay={() => { recordPlaybackDiagnostic('canplay'); if (!playbackBuffering) setPlaybackError('') }} onLoadedMetadata={(event) => { const video = event.currentTarget; const duration = video.duration; recordPlaybackDiagnostic('loadedmetadata', { durationSeconds: Number.isFinite(duration) ? duration : null }); const resumeOffset = playback.session.transcoded ? 0 : playback.request.startOffsetSeconds ?? 0; if (resumeOffset > 0 && Number.isFinite(duration) && duration > resumeOffset && video.currentTime < resumeOffset) video.currentTime = resumeOffset; lastPlaybackPositionRef.current = currentPlaybackPosition(playback); setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onDurationChange={(event) => { const duration = event.currentTarget.duration; recordPlaybackDiagnostic('durationchange', { durationSeconds: Number.isFinite(duration) ? duration : null }); setVideoClock((current) => ({ ...current, duration: Number.isFinite(duration) ? duration : current.duration })) }} onTimeUpdate={handleVideoTimeUpdate}>
           </video>
           {activeSubtitleCue && <div aria-live="off" className="embedded-subtitle-overlay">{activeSubtitleCue.text}</div>}
           <div className="video-controls">{(playback.catchupProgram || playback.program.kind !== 'Live') && timelineDuration > 0 && <div className="playback-timeline"><span>{formatPlaybackTime(seekTarget ?? timelinePosition)}</span><input aria-label="Playback position" max={timelineDuration} min={0} onChange={(event) => setSeekTarget(Number(event.target.value))} onKeyUp={(event) => { if (event.key === 'Enter' || event.key.startsWith('Arrow')) seekPlayback(Number(event.currentTarget.value)) }} onPointerUp={(event) => seekPlayback(Number(event.currentTarget.value))} step={1} type="range" value={Math.max(0, Math.min(timelineDuration, seekTarget ?? timelinePosition))} /><span>{formatPlaybackTime(timelineDuration)}</span></div>}

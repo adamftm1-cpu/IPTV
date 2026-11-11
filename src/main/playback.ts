@@ -154,11 +154,20 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     })
   })
   transcoder.once('close', (code, signal) => {
+    const inputTruncated = /stream ends prematurely|error during demuxing|error retrieving a packet|input\/output error|i\/o error/i.test(stderr)
+    if (inputTruncated) {
+      recordSessionDiagnostic(session, 'transcode-input-truncated', {
+        outputBytes,
+        elapsedMs: Date.now() - startedAt,
+        stderr: redactDiagnosticText(stderr, session.upstreamUrl),
+      })
+    }
     recordSessionDiagnostic(session, 'transcode-process-closed', {
       exitCode: code,
       signal,
       outputBytes,
       elapsedMs: Date.now() - startedAt,
+      inputTruncated,
       stderr: redactDiagnosticText(stderr, session.upstreamUrl),
     })
     if (session.transcoder === transcoder) session.transcoder = undefined
