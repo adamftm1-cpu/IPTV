@@ -1,7 +1,6 @@
 import { app, net, protocol } from 'electron'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { posix } from 'node:path'
 import { Readable } from 'node:stream'
 import ffmpegPath from 'ffmpeg-static'
 import { SUBTITLE_WINDOW_SECONDS, type PlaybackDiagnosticEntry, type PlaybackMediaDetails, type PlaybackRequest, type PlaybackSession, type PlaybackTrack } from '../shared/provider'
@@ -10,7 +9,8 @@ import { readProviderCredentials } from './provider'
 
 interface StreamSession {
   upstreamUrl: URL
-  streamPathPrefix: string
+  streamResources: Map<string, URL>
+  streamResourceIds: Map<string, string>
   kind: PlaybackRequest['kind']
   extension: string
   createdAt: number
@@ -31,6 +31,7 @@ const closedSessionDiagnostics = new Map<string, PlaybackDiagnosticEntry[]>()
 const transcodeExtensions = new Set(['mkv', 'avi', 'flv', 'wmv', 'mov'])
 const textSubtitleCodecs = new Set(['ass', 'ssa', 'subrip', 'srt', 'mov_text', 'webvtt', 'text'])
 const MAX_SESSION_DIAGNOSTICS = 2000
+const MAX_SESSION_STREAM_RESOURCES = 2000
 
 protocol.registerSchemesAsPrivileged([{
   scheme: 'signal-stream',
@@ -46,7 +47,7 @@ function corsHeaders(): Headers {
   })
 }
 
-function localStreamUri(rawUri: string, manifestUrl: URL, token: string, prefix: string): string {
+function localStreamUri(rawUri: string, manifestUrl: URL, token: string, session: StreamSession): string {
   let target: URL
   try {
     target = new URL(rawUri, manifestUrl)
@@ -55,20 +56,28 @@ function localStreamUri(rawUri: string, manifestUrl: URL, token: string, prefix:
   }
 
   if (target.origin !== manifestUrl.origin) return rawUri
-  let relativePath = target.pathname.startsWith(prefix)
-    ? target.pathname.slice(prefix.length)
-    : posix.relative(posix.dirname(manifestUrl.pathname), target.pathname)
-  if (!relativePath || relativePath === '.' || relativePath.startsWith('../') || posix.isAbsolute(relativePath)) return rawUri
-
-  const encodedPath = relativePath.split('/').map(encodeURIComponent).join('/')
-  return `signal-stream://stream/${token}/${encodedPath}${target.search}`
+  let resourceId = session.streamResourceIds.get(target.href)
+  if (!resourceId) {
+    resourceId = randomBytes(12).toString('hex')
+    session.streamResourceIds.set(target.href, resourceId)
+    session.streamResources.set(resourceId, target)
+    if (session.streamResources.size > MAX_SESSION_STREAM_RESOURCES) {
+      const oldestResourceId = session.streamResources.keys().next().value
+      if (oldestResourceId) {
+        const oldestUrl = session.streamResources.get(oldestResourceId)
+        session.streamResources.delete(oldestResourceId)
+        if (oldestUrl) session.streamResourceIds.delete(oldestUrl.href)
+      }
+    }
+  }
+  return `signal-stream://stream/${token}/${resourceId}`
 }
 
-function rewriteManifest(text: string, manifestUrl: URL, token: string, prefix: string): string {
+function rewriteManifest(text: string, manifestUrl: URL, token: string, session: StreamSession): string {
   return text
-    .replace(/URI="([^"]+)"/g, (_match, uri: string) => `URI="${localStreamUri(uri, manifestUrl, token, prefix)}"`)
+    .replace(/URI="([^"]+)"/g, (_match, uri: string) => `URI="${localStreamUri(uri, manifestUrl, token, session)}"`)
     .split(/\r?\n/)
-    .map((line) => line && !line.startsWith('#') ? localStreamUri(line, manifestUrl, token, prefix) : line)
+    .map((line) => line && !line.startsWith('#') ? localStreamUri(line, manifestUrl, token, session) : line)
     .join('\n')
 }
 
@@ -261,11 +270,13 @@ export function registerPlaybackProtocol(): void {
     const session = token ? sessions.get(token) : undefined
     if (!session) return new Response('Playback session expired', { status: 410, headers: corsHeaders() })
 
-    const relativePath = relativeParts.map((part) => decodeURIComponent(part)).join('/')
-    if (relativePath.split('/').some((part) => part === '..')) return new Response('Invalid stream path', { status: 400, headers: corsHeaders() })
-    const upstreamUrl = relativePath && relativePath !== 'index.m3u8'
-      ? new URL(relativePath.split('/').map(encodeURIComponent).join('/') + url.search, session.upstreamUrl)
-      : session.upstreamUrl
+    const resourceId = relativeParts.join('/')
+    const upstreamUrl = !resourceId || resourceId === 'index.m3u8'
+      ? session.upstreamUrl
+      : relativeParts.length === 1
+        ? session.streamResources.get(resourceId)
+        : undefined
+    if (!upstreamUrl) return new Response('Stream resource not found', { status: 404, headers: corsHeaders() })
 
     try {
       if (session.transcodeMode) {
@@ -298,7 +309,7 @@ export function registerPlaybackProtocol(): void {
           byteLength: Buffer.byteLength(manifest, 'utf8'),
           elapsedMs: Date.now() - requestStartedAt,
         })
-        const body = rewriteManifest(manifest, new URL(upstream.url || upstreamUrl), token!, session.streamPathPrefix)
+        const body = rewriteManifest(manifest, new URL(upstream.url || upstreamUrl), token!, session)
         return new Response(body, { status: upstream.status, headers: responseHeaders })
       }
 
@@ -344,13 +355,15 @@ export async function openPlayback(input: unknown): Promise<PlaybackSession> {
   if (request.audioTrackIndex !== undefined && (!Number.isInteger(request.audioTrackIndex) || request.audioTrackIndex < 0 || request.audioTrackIndex > 255)) {
     throw new Error('Invalid audio track selection.')
   }
-  const transcodeMode = request.forceAudioTranscode
-    ? 'audio'
-    : transcodeExtensions.has(extension)
-      ? 'full'
-      : request.audioTrackIndex !== undefined
-        ? 'audio'
-        : null
+  const transcodeMode = request.forceVideoTranscode
+    ? 'full'
+    : request.forceAudioTranscode
+      ? 'audio'
+      : transcodeExtensions.has(extension)
+        ? 'full'
+        : request.audioTrackIndex !== undefined
+          ? 'audio'
+          : null
   const durationSeconds = Math.max(0, Number(request.durationSeconds) || (request.kind === 'catchup'
     ? Number(request.endTimestamp) - Number(request.startTimestamp)
     : 0))
@@ -387,12 +400,13 @@ export async function openPlayback(input: unknown): Promise<PlaybackSession> {
   const token = randomBytes(24).toString('hex')
   sessions.set(token, {
     upstreamUrl,
-    streamPathPrefix,
     kind: request.kind,
     extension,
     createdAt: Date.now(),
     diagnostics: [],
     transcodeMode,
+    streamResources: new Map(),
+    streamResourceIds: new Map(),
     startOffsetSeconds,
     durationSeconds,
     requestedAudioTrackIndex: request.audioTrackIndex,
@@ -413,6 +427,7 @@ export async function openPlayback(input: unknown): Promise<PlaybackSession> {
     token,
     format: transcodeMode ? 'ts' : extension,
     transcoded: transcodeMode !== null,
+    transcodeMode,
     durationSeconds,
   }
 }

@@ -95,6 +95,7 @@ export interface PlaybackRequest {
   durationSeconds?: number
   startOffsetSeconds?: number
   forceAudioTranscode?: boolean
+  forceVideoTranscode?: boolean
   audioTrackIndex?: number
 }
 
@@ -103,6 +104,7 @@ export interface PlaybackSession {
   token: string
   format: string
   transcoded: boolean
+  transcodeMode: 'full' | 'audio' | null
   durationSeconds: number
 }
 

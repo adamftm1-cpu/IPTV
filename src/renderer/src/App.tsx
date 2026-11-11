@@ -251,6 +251,7 @@ function App(): JSX.Element {
   const lastPlaybackPositionRef = useRef<number | null>(null)
   const revealVideoControlsRef = useRef<() => void>(() => {})
   const audioFallbackAttempted = useRef(false)
+  const videoFallbackAttempted = useRef(false)
   const subtitleRequestGenerationRef = useRef(0)
   const subtitleWindowStartRef = useRef(0)
   const subtitleWindowEndRef = useRef(0)
@@ -265,6 +266,7 @@ function App(): JSX.Element {
   const [diagnosticExporting, setDiagnosticExporting] = useState(false)
   const stallTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const automaticStallRetriesRef = useRef(0)
+  const reconnectingPlaybackRef = useRef(false)
   const playbackStartedRef = useRef(false)
   const [playbackBuffering, setPlaybackBuffering] = useState(false)
   const [isPlaying, setIsPlaying] = useState(false)
@@ -689,9 +691,12 @@ function App(): JSX.Element {
     setHlsSubtitleTracks([])
     setTrackStatus('')
     const format = playback.session.format.toLowerCase()
+    const isLive = playback.program.kind === 'Live' && !playback.catchupProgram
     if (format === 'm3u8' || format === 'm3u') {
       const hls = Hls.isSupported() ? new Hls({
         enableWorker: true,
+        maxBufferLength: isLive ? 30 : 60,
+        maxMaxBufferLength: isLive ? 60 : 120,
         manifestLoadingMaxRetry: 4,
         levelLoadingMaxRetry: 4,
         fragLoadingMaxRetry: 6,
@@ -708,12 +713,12 @@ function App(): JSX.Element {
           })
           if (!data.fatal) return
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            setPlaybackError('The connection to this stream failed. Check your connection or retry the channel.')
+            attemptAutomaticPlaybackReconnect('hls-network-error')
           } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoveryAttempted.current) {
             mediaRecoveryAttempted.current = true
             hls.recoverMediaError()
-          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !playback.session.transcoded) {
-            retryAudioTranscode()
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && playback.session.transcodeMode !== 'full') {
+            retryMediaTranscode()
           } else {
             setPlaybackError('The stream could not be played. It may be offline or use an unsupported format.')
           }
@@ -743,16 +748,22 @@ function App(): JSX.Element {
         setPlaybackError('This device cannot play raw MPEG-TS streams.')
       } else {
         const transportStream = mpegts.createPlayer(
-          { type: 'mpegts', isLive: playback.program.kind === 'Live' && !playback.catchupProgram, url: playback.session.url },
-          { enableWorker: true, enableStashBuffer: playback.program.kind !== 'Live' || Boolean(playback.catchupProgram) },
+          { type: 'mpegts', isLive, url: playback.session.url },
+          {
+            enableWorker: true,
+            enableStashBuffer: !isLive,
+            ...(!isLive ? { stashInitialSize: 1024 * 1024 } : {}),
+          },
         )
         transportStream.on(mpegts.Events.ERROR, (type) => {
           recordPlaybackDiagnostic('mpegts-error', { type })
-          if (type === mpegts.ErrorTypes.MEDIA_ERROR && !playback.session.transcoded) {
-            retryAudioTranscode()
+          if (type === mpegts.ErrorTypes.NETWORK_ERROR) {
+            attemptAutomaticPlaybackReconnect('mpegts-network-error')
+          } else if (type === mpegts.ErrorTypes.MEDIA_ERROR && playback.session.transcodeMode !== 'full') {
+            retryMediaTranscode()
           } else {
-            setPlaybackError(type === mpegts.ErrorTypes.NETWORK_ERROR
-              ? 'The connection to this stream failed. Check your connection or retry the channel.'
+            setPlaybackError(type === mpegts.ErrorTypes.MEDIA_ERROR
+              ? 'The transport stream could not be decoded.'
               : 'The transport stream failed. It may be offline or use an unsupported format.')
           }
         })
@@ -1062,12 +1073,47 @@ function App(): JSX.Element {
     })
   }
 
+  function retryVideoTranscode(): void {
+    if (!playback || playback.session.transcodeMode === 'full' || videoFallbackAttempted.current) return
+    recordPlaybackDiagnostic('video-transcode-retry-requested')
+    videoFallbackAttempted.current = true
+    const previousToken = playback.session.token
+    setPlaybackError('Retrying with compatible video and audio…')
+    const request = {
+      ...playback.request,
+      forceAudioTranscode: undefined,
+      forceVideoTranscode: true,
+    }
+    void window.desktop.openPlayback(request).then(async (session) => {
+      if (playbackTokenRef.current !== previousToken) {
+        await closePlaybackSession(session.token)
+        return
+      }
+      await closePlaybackSession(previousToken)
+      playbackTokenRef.current = session.token
+      setPlayback((current) => current ? { ...current, session, request } : current)
+      setPlaybackError('')
+    }).catch((error: unknown) => {
+      recordPlaybackDiagnostic('video-transcode-retry-failed', {
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      })
+      setPlaybackError(error instanceof Error ? error.message : 'Video compatibility retry failed.')
+    })
+  }
+
+  function retryMediaTranscode(): void {
+    if (!playback) return
+    if (playback.session.transcodeMode === null) retryAudioTranscode()
+    else if (playback.session.transcodeMode === 'audio') retryVideoTranscode()
+  }
+
   async function retryCurrentPlayback(): Promise<void> {
     await reconnectCurrentPlayback(false)
   }
 
   async function reconnectCurrentPlayback(automatic: boolean): Promise<void> {
-    if (!playback || retryingPlayback) return
+    if (!playback || reconnectingPlaybackRef.current || retryingPlayback) return
+    reconnectingPlaybackRef.current = true
     recordPlaybackDiagnostic(automatic ? 'automatic-reconnect-requested' : 'manual-reconnect-requested')
     const originalToken = playback.session.token
     const position = currentPlaybackPosition(playback)
@@ -1095,8 +1141,22 @@ function App(): JSX.Element {
       recordPlaybackDiagnostic('reconnect-failed', { errorName: error instanceof Error ? error.name : 'UnknownError' })
       setPlaybackError(error instanceof Error ? error.message : 'Could not reconnect to this provider stream.')
     } finally {
+      reconnectingPlaybackRef.current = false
       setRetryingPlayback(false)
     }
+  }
+
+  function attemptAutomaticPlaybackReconnect(reason: string): void {
+    if (!playback || reconnectingPlaybackRef.current || retryingPlayback) return
+    if (automaticStallRetriesRef.current >= 2) {
+      recordPlaybackDiagnostic('automatic-reconnect-limit-reached', { reason })
+      setPlaybackBuffering(false)
+      setPlaybackError('The stream is still unavailable. Check your connection or retry the stream.')
+      return
+    }
+    automaticStallRetriesRef.current += 1
+    recordPlaybackDiagnostic('automatic-reconnect-triggered', { reason })
+    void reconnectCurrentPlayback(true)
   }
 
   function handleVideoWaiting(): void {
@@ -1112,14 +1172,7 @@ function App(): JSX.Element {
         setPlaybackBuffering(false)
         return
       }
-      if (automaticStallRetriesRef.current >= 2) {
-        recordPlaybackDiagnostic('automatic-reconnect-limit-reached')
-        setPlaybackBuffering(false)
-        setPlaybackError('The stream is still buffering. Check your connection or retry the stream.')
-        return
-      }
-      automaticStallRetriesRef.current += 1
-      void reconnectCurrentPlayback(true)
+      attemptAutomaticPlaybackReconnect('playback-stall')
     }, 20_000)
   }
 
@@ -1148,12 +1201,12 @@ function App(): JSX.Element {
     if (!playback) return
     recordPlaybackDiagnostic('media-error', { errorCode: error?.code ?? 0 })
     if (error?.code === MediaError.MEDIA_ERR_NETWORK) {
-      setPlaybackError('The connection to this stream failed. Check your connection or retry the channel.')
+      attemptAutomaticPlaybackReconnect('media-network-error')
       return
     }
     if ((error?.code === MediaError.MEDIA_ERR_DECODE || error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED)
-      && !playback.session.transcoded) {
-      retryAudioTranscode()
+      && playback.session.transcodeMode !== 'full') {
+      retryMediaTranscode()
       return
     }
     const reason = error?.code === MediaError.MEDIA_ERR_NETWORK
@@ -1194,6 +1247,7 @@ function App(): JSX.Element {
     setOpenTrackMenu(null)
     setTrackDiscoveryLoading(false)
     audioFallbackAttempted.current = false
+    videoFallbackAttempted.current = false
     setChannelEpg([])
     setEpgError('')
     setEpgLoading(item.kind === 'live' && !catchupProgram)
@@ -1737,6 +1791,7 @@ function App(): JSX.Element {
         ...requestAtCurrentPosition(playback, currentPlaybackPosition(playback)),
         audioTrackIndex: track.index,
         forceAudioTranscode: undefined,
+        forceVideoTranscode: undefined,
       }
       const session = await window.desktop.openPlayback(request)
       if (playbackTokenRef.current !== previousToken) {
@@ -1744,6 +1799,9 @@ function App(): JSX.Element {
         return
       }
       playbackTokenRef.current = session.token
+      audioFallbackAttempted.current = false
+      videoFallbackAttempted.current = false
+      mediaRecoveryAttempted.current = false
       setPlayback((current) => current ? { ...current, session, request } : current)
       setTrackStatus('')
     } catch (error) {
