@@ -1215,8 +1215,8 @@ function App(): JSX.Element {
     }
     void window.desktop.getPlaybackDiagnostics(token).then((entries) => {
       if (playbackTokenRef.current !== token) return
-      if (entries.some((entry) => entry.event === 'transcode-input-truncated')) {
-        setPlaybackError('The provider stream ended before the movie finished. Check the source or retry from your last position.')
+      if (entries.some((entry) => entry.event === 'transcode-input-truncated' || entry.event === 'transcode-output-failed')) {
+        setPlaybackError('The stream or transcoder stopped before the movie finished. Retry from your last position.')
       } else {
         removeWatchProgress(progressKey)
       }

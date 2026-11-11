@@ -32,6 +32,20 @@ const transcodeExtensions = new Set(['mkv', 'avi', 'flv', 'wmv', 'mov'])
 const textSubtitleCodecs = new Set(['ass', 'ssa', 'subrip', 'srt', 'mov_text', 'webvtt', 'text'])
 const MAX_SESSION_DIAGNOSTICS = 2000
 const MAX_SESSION_STREAM_RESOURCES = 2000
+const MAX_TRANSCODE_DIAGNOSTIC_TEXT = 16 * 1024
+const TRANSCODE_PROGRESS_KEYS = new Set([
+  'frame',
+  'fps',
+  'bitrate',
+  'total_size',
+  'out_time_us',
+  'out_time_ms',
+  'out_time',
+  'dup_frames',
+  'drop_frames',
+  'speed',
+  'progress',
+])
 
 protocol.registerSchemesAsPrivileged([{
   scheme: 'signal-stream',
@@ -135,39 +149,92 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-ac', '2']
   const transcoder = spawn(executable, [
     '-hide_banner', '-loglevel', 'error', '-nostdin',
+    '-stats_period', '5', '-progress', 'pipe:2',
     ...(session.startOffsetSeconds > 0 ? ['-ss', String(session.startOffsetSeconds)] : []),
+    '-fflags', '+genpts+discardcorrupt',
     '-i', session.upstreamUrl.href,
     '-map', '0:v:0?', ...audioMap,
-    ...codecArguments, '-f', 'mpegts', 'pipe:1',
+    ...codecArguments,
+    '-avoid_negative_ts', 'make_zero',
+    '-muxdelay', '0',
+    '-muxpreload', '0',
+    '-mpegts_flags', '+initial_discontinuity',
+    '-f', 'mpegts', 'pipe:1',
   ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
   session.transcoder = transcoder
   const startedAt = Date.now()
   let stderr = ''
+  let stderrPending = ''
   let outputBytes = 0
+  let lastProgressDiagnosticAt = startedAt
+  const transcodeProgress: Record<string, string> = {}
   transcoder.stderr?.on('data', (chunk: Buffer) => {
-    if (stderr.length < 16 * 1024) stderr += chunk.toString('utf8').slice(0, 16 * 1024 - stderr.length)
+    const text = chunk.toString('utf8')
+    stderr = (stderr + text).slice(-MAX_TRANSCODE_DIAGNOSTIC_TEXT)
+    const lines = (stderrPending + text).split(/\r?\n/)
+    stderrPending = (lines.pop() ?? '').slice(-MAX_TRANSCODE_DIAGNOSTIC_TEXT)
+    for (const line of lines) {
+      const separator = line.indexOf('=')
+      if (separator <= 0) continue
+      const key = line.slice(0, separator)
+      if (!TRANSCODE_PROGRESS_KEYS.has(key)) continue
+      transcodeProgress[key] = line.slice(separator + 1)
+      if (key !== 'progress') continue
+      const now = Date.now()
+      if (now - lastProgressDiagnosticAt < 15_000 && transcodeProgress.progress !== 'end') continue
+      lastProgressDiagnosticAt = now
+      recordSessionDiagnostic(session, 'transcode-progress', {
+        ...transcodeProgress,
+        outputBytes,
+      })
+    }
   })
   transcoder.stdout?.on('close', () => {
     recordSessionDiagnostic(session, 'transcode-output-closed', {
       outputBytes,
       elapsedMs: Date.now() - startedAt,
+      progress: transcodeProgress.progress ?? null,
+    })
+  })
+  transcoder.stdout?.on('error', (error: Error) => {
+    recordSessionDiagnostic(session, 'transcode-output-error', {
+      errorName: error.name,
+      errorMessage: error.message.slice(0, 500),
+      outputBytes,
+      ...transcodeProgress,
     })
   })
   transcoder.once('close', (code, signal) => {
     const inputTruncated = /stream ends prematurely|error during demuxing|error retrieving a packet|input\/output error|i\/o error/i.test(stderr)
+    const outputMuxFailed = /error submitting a packet to the muxer|error muxing a packet|error writing trailer|error closing file/i.test(stderr)
+    const exitCode = code !== null && code > 0x7fffffff ? code - 0x1_0000_0000 : code
     if (inputTruncated) {
       recordSessionDiagnostic(session, 'transcode-input-truncated', {
         outputBytes,
         elapsedMs: Date.now() - startedAt,
+        ...transcodeProgress,
+        stderr: redactDiagnosticText(stderr, session.upstreamUrl),
+      })
+    }
+    if (outputMuxFailed || code !== 0 && signal === null) {
+      recordSessionDiagnostic(session, 'transcode-output-failed', {
+        exitCode,
+        signal,
+        outputBytes,
+        elapsedMs: Date.now() - startedAt,
+        muxerError: outputMuxFailed,
+        ...transcodeProgress,
         stderr: redactDiagnosticText(stderr, session.upstreamUrl),
       })
     }
     recordSessionDiagnostic(session, 'transcode-process-closed', {
-      exitCode: code,
+      exitCode,
       signal,
       outputBytes,
       elapsedMs: Date.now() - startedAt,
       inputTruncated,
+      outputMuxFailed,
+      ...transcodeProgress,
       stderr: redactDiagnosticText(stderr, session.upstreamUrl),
     })
     if (session.transcoder === transcoder) session.transcoder = undefined
@@ -182,6 +249,8 @@ async function startTranscode(session: StreamSession): Promise<Response> {
   })
   transcoder.on('error', () => {
     recordSessionDiagnostic(session, 'transcode-process-error', {
+      outputBytes,
+      ...transcodeProgress,
       stderr: redactDiagnosticText(stderr, session.upstreamUrl),
     })
     if (!processStarted) {
