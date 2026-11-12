@@ -1,6 +1,7 @@
 import { app, net, protocol } from 'electron'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import os from 'node:os'
 import { Readable } from 'node:stream'
 import ffmpegPath from 'ffmpeg-static'
 import { SUBTITLE_WINDOW_SECONDS, type PlaybackDiagnosticEntry, type PlaybackMediaDetails, type PlaybackRequest, type PlaybackSession, type PlaybackTrack } from '../shared/provider'
@@ -32,7 +33,8 @@ const transcodeExtensions = new Set(['mkv', 'avi', 'flv', 'wmv', 'mov'])
 const textSubtitleCodecs = new Set(['ass', 'ssa', 'subrip', 'srt', 'mov_text', 'webvtt', 'text'])
 const MAX_SESSION_DIAGNOSTICS = 2000
 const MAX_SESSION_STREAM_RESOURCES = 2000
-const MAX_TRANSCODE_DIAGNOSTIC_TEXT = 16 * 1024
+const MAX_TRANSCODE_DIAGNOSTIC_TEXT = 32 * 1024
+let previousSystemCpuTimes: Array<{ idle: number; total: number }> | undefined
 const TRANSCODE_PROGRESS_KEYS = new Set([
   'frame',
   'fps',
@@ -132,9 +134,46 @@ function redactDiagnosticText(text: string, upstreamUrl: URL): string {
       return '[redacted-url]'
     }
   })
-  redacted = redacted.replace(/([?&](?:username|password|token|auth|key|apikey)=)[^&\s"'<>]*/gi, '$1[redacted]')
+  redacted = redacted.replace(/([?&](?:username|user|password|pass|token|auth|key|apikey|secret|signature)=)[^&\s"'<>]*/gi, '$1[redacted]')
   redacted = redacted.replace(/\/(live|movie|series|timeshift)\/[^/\s]+\/[^/\s]+/gi, '/$1/[redacted]/[redacted]')
+  redacted = redacted.replace(/((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*)[^\r\n]*/gi, '$1[redacted]')
   return redacted.slice(0, 8000)
+}
+
+function getTranscodeResourceDetails(): Record<string, string | number | boolean | null> {
+  const memory = process.memoryUsage()
+  const cpus = os.cpus()
+  const currentCpuTimes = cpus.map(({ times }) => ({
+    idle: times.idle,
+    total: times.user + times.nice + times.sys + times.idle + times.irq,
+  }))
+  const [loadAverage1m, loadAverage5m, loadAverage15m] = os.loadavg()
+  const supportsLoadAverage = process.platform !== 'win32'
+  const previousCpuTimes = previousSystemCpuTimes
+  let systemCpuUsagePercent: number | null = null
+  if (previousCpuTimes?.length === currentCpuTimes.length) {
+    const totalDelta = currentCpuTimes.reduce((sum, cpu, index) =>
+      sum + cpu.total - previousCpuTimes[index].total, 0)
+    const idleDelta = currentCpuTimes.reduce((sum, cpu, index) =>
+      sum + cpu.idle - previousCpuTimes[index].idle, 0)
+    if (totalDelta > 0) {
+      systemCpuUsagePercent = Math.min(100, Math.max(0, Math.round((1 - idleDelta / totalDelta) * 1000) / 10))
+    }
+  }
+  previousSystemCpuTimes = currentCpuTimes
+  return {
+    systemPlatform: process.platform,
+    systemArchitecture: process.arch,
+    logicalCpuCount: cpus.length,
+    systemCpuUsagePercent,
+    systemTotalMemoryBytes: os.totalmem(),
+    systemFreeMemoryBytes: os.freemem(),
+    systemLoadAverage1m: supportsLoadAverage ? loadAverage1m : null,
+    systemLoadAverage5m: supportsLoadAverage ? loadAverage5m : null,
+    systemLoadAverage15m: supportsLoadAverage ? loadAverage15m : null,
+    appProcessRssBytes: memory.rss,
+    appProcessHeapUsedBytes: memory.heapUsed,
+  }
 }
 
 async function startTranscode(session: StreamSession): Promise<Response> {
@@ -148,7 +187,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     ? ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-ac', '2']
     : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-ac', '2']
   const transcoder = spawn(executable, [
-    '-hide_banner', '-loglevel', 'error', '-nostdin',
+    '-hide_banner', '-loglevel', 'verbose', '-nostdin',
     '-stats_period', '5', '-progress', 'pipe:2',
     ...(session.startOffsetSeconds > 0 ? ['-ss', String(session.startOffsetSeconds)] : []),
     '-fflags', '+genpts+discardcorrupt',
@@ -163,17 +202,28 @@ async function startTranscode(session: StreamSession): Promise<Response> {
   ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
   session.transcoder = transcoder
   const startedAt = Date.now()
-  let stderr = ''
+  let stderrHead = ''
+  let stderrTail = ''
+  let stderrLength = 0
   let stderrPending = ''
   let outputBytes = 0
   let lastProgressDiagnosticAt = startedAt
   const transcodeProgress: Record<string, string> = {}
+  const appendDiagnosticLine = (line: string): void => {
+    const text = `${redactDiagnosticText(line, session.upstreamUrl)}\n`
+    stderrLength += text.length
+    stderrHead = (stderrHead + text).slice(0, 8 * 1024)
+    stderrTail = (stderrTail + text).slice(-MAX_TRANSCODE_DIAGNOSTIC_TEXT)
+  }
   transcoder.stderr?.on('data', (chunk: Buffer) => {
-    const text = chunk.toString('utf8')
-    stderr = (stderr + text).slice(-MAX_TRANSCODE_DIAGNOSTIC_TEXT)
-    const lines = (stderrPending + text).split(/\r?\n/)
-    stderrPending = (lines.pop() ?? '').slice(-MAX_TRANSCODE_DIAGNOSTIC_TEXT)
+    const lines = (stderrPending + chunk.toString('utf8')).split(/\r?\n/)
+    const pending = lines.pop() ?? ''
+    stderrPending = pending.length <= MAX_TRANSCODE_DIAGNOSTIC_TEXT ? pending : ''
+    if (pending.length > MAX_TRANSCODE_DIAGNOSTIC_TEXT) {
+      appendDiagnosticLine('[oversized FFmpeg diagnostic line omitted]')
+    }
     for (const line of lines) {
+      appendDiagnosticLine(line)
       const separator = line.indexOf('=')
       if (separator <= 0) continue
       const key = line.slice(0, separator)
@@ -186,6 +236,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
       recordSessionDiagnostic(session, 'transcode-progress', {
         ...transcodeProgress,
         outputBytes,
+        ...getTranscodeResourceDetails(),
       })
     }
   })
@@ -205,6 +256,11 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     })
   })
   transcoder.once('close', (code, signal) => {
+    if (stderrPending) appendDiagnosticLine(stderrPending)
+    stderrPending = ''
+    const stderr = stderrLength > MAX_TRANSCODE_DIAGNOSTIC_TEXT
+      ? `${stderrHead}\n[... FFmpeg diagnostics truncated ...]\n${stderrTail}`
+      : stderrTail
     const inputTruncated = /stream ends prematurely|error during demuxing|error retrieving a packet|input\/output error|i\/o error/i.test(stderr)
     const outputMuxFailed = /error submitting a packet to the muxer|error muxing a packet|error writing trailer|error closing file/i.test(stderr)
     const exitCode = code !== null && code > 0x7fffffff ? code - 0x1_0000_0000 : code
@@ -213,6 +269,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
         outputBytes,
         elapsedMs: Date.now() - startedAt,
         ...transcodeProgress,
+        ...getTranscodeResourceDetails(),
         stderr: redactDiagnosticText(stderr, session.upstreamUrl),
       })
     }
@@ -224,6 +281,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
         elapsedMs: Date.now() - startedAt,
         muxerError: outputMuxFailed,
         ...transcodeProgress,
+        ...getTranscodeResourceDetails(),
         stderr: redactDiagnosticText(stderr, session.upstreamUrl),
       })
     }
@@ -235,6 +293,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
       inputTruncated,
       outputMuxFailed,
       ...transcodeProgress,
+      ...getTranscodeResourceDetails(),
       stderr: redactDiagnosticText(stderr, session.upstreamUrl),
     })
     if (session.transcoder === transcoder) session.transcoder = undefined
@@ -244,14 +303,18 @@ async function startTranscode(session: StreamSession): Promise<Response> {
   const startup = new Promise<boolean>((resolve) => { resolveStartup = resolve })
   transcoder.once('spawn', () => {
     processStarted = true
-    recordSessionDiagnostic(session, 'transcode-process-started', { elapsedMs: Date.now() - startedAt })
+    recordSessionDiagnostic(session, 'transcode-process-started', {
+      elapsedMs: Date.now() - startedAt,
+      ...getTranscodeResourceDetails(),
+    })
     resolveStartup(true)
   })
   transcoder.on('error', () => {
     recordSessionDiagnostic(session, 'transcode-process-error', {
       outputBytes,
       ...transcodeProgress,
-      stderr: redactDiagnosticText(stderr, session.upstreamUrl),
+      ...getTranscodeResourceDetails(),
+      stderr: redactDiagnosticText(`${stderrTail}\n${stderrPending}`, session.upstreamUrl),
     })
     if (!processStarted) {
       resolveStartup(false)
@@ -368,6 +431,22 @@ export function registerPlaybackProtocol(): void {
       const upstream = await net.fetch(upstreamUrl.href, { method: request.method, headers, redirect: 'follow' })
       const responseHeaders = new Headers(upstream.headers)
       corsHeaders().forEach((value, name) => responseHeaders.set(name, value))
+      const diagnosticHeaders = Object.fromEntries([
+        'accept-ranges',
+        'cache-control',
+        'content-encoding',
+        'content-length',
+        'content-range',
+        'content-type',
+        'date',
+        'last-modified',
+        'retry-after',
+        'server',
+        'transfer-encoding',
+      ].flatMap((name) => {
+        const value = upstream.headers.get(name)
+        return value === null ? [] : [[name, value]]
+      }))
       recordSessionDiagnostic(session, 'provider-response', {
         status: upstream.status,
         ok: upstream.ok,
@@ -376,6 +455,7 @@ export function registerPlaybackProtocol(): void {
         contentType: upstream.headers.get('content-type'),
         contentLength: Number(upstream.headers.get('content-length')) || null,
         contentRange: upstream.headers.get('content-range'),
+        safeHeaders: JSON.stringify(diagnosticHeaders),
         elapsedMs: Date.now() - requestStartedAt,
         manifest: upstream.headers.get('content-type')?.toLowerCase().includes('mpegurl')
           || upstreamUrl.pathname.toLowerCase().endsWith('.m3u8'),

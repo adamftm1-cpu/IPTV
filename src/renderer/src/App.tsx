@@ -346,7 +346,7 @@ function App(): JSX.Element {
         droppedEntryCount: playbackDiagnosticsDroppedRef.current,
         credentialsIncluded: false,
         fullStreamUrlsIncluded: false,
-        providerDataIncluded: 'Response status, media headers, byte counts, FFmpeg diagnostics; response bodies excluded',
+        providerDataIncluded: 'Provider response status and allowlisted headers; sanitized FFmpeg input diagnostics, progress and errors; aggregate system resource samples; response bodies, credentials and full stream URLs excluded',
         entries,
       }, null, 2)
       const saved = await window.desktop.exportPlaybackDiagnostics(contents)
