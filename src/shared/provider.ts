@@ -150,6 +150,9 @@ export interface PlaybackDiagnosticEntry {
     networkState: number
     errorCode: number | null
     buffered: Array<{ start: number; end: number }>
+    bufferedAheadSeconds?: number | null
+    totalVideoFrames?: number | null
+    droppedVideoFrames?: number | null
   }
   details?: Record<string, string | number | boolean | null>
 }

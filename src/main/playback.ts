@@ -34,7 +34,20 @@ const textSubtitleCodecs = new Set(['ass', 'ssa', 'subrip', 'srt', 'mov_text', '
 const MAX_SESSION_DIAGNOSTICS = 2000
 const MAX_SESSION_STREAM_RESOURCES = 2000
 const MAX_TRANSCODE_DIAGNOSTIC_TEXT = 32 * 1024
+const MAX_REDACTED_TRANSCODE_LOG_LENGTH = 40 * 1024
 let previousSystemCpuTimes: Array<{ idle: number; total: number }> | undefined
+const SAFE_HTTP_RESPONSE_HEADERS = new Set([
+  'accept-ranges',
+  'cache-control',
+  'content-encoding',
+  'content-length',
+  'content-range',
+  'content-type',
+  'date',
+  'retry-after',
+  'server',
+  'transfer-encoding',
+])
 const TRANSCODE_PROGRESS_KEYS = new Set([
   'frame',
   'fps',
@@ -121,7 +134,7 @@ function recordSessionDiagnostic(
   if (session.diagnostics.length > MAX_SESSION_DIAGNOSTICS) session.diagnostics.shift()
 }
 
-function redactDiagnosticText(text: string, upstreamUrl: URL): string {
+function redactDiagnosticText(text: string, upstreamUrl: URL, maxLength = 8000): string {
   const sourceUrl = new URL(upstreamUrl)
   sourceUrl.search = ''
   const sourcePrefix = `${sourceUrl.origin}${sourceUrl.pathname}`
@@ -135,9 +148,11 @@ function redactDiagnosticText(text: string, upstreamUrl: URL): string {
     }
   })
   redacted = redacted.replace(/([?&](?:username|user|password|pass|token|auth|key|apikey|secret|signature)=)[^&\s"'<>]*/gi, '$1[redacted]')
-  redacted = redacted.replace(/\/(live|movie|series|timeshift)\/[^/\s]+\/[^/\s]+/gi, '/$1/[redacted]/[redacted]')
+  redacted = redacted.replace(/\b(?:username|user|password|pass|token|auth|api[_-]?key|secret|signature)\s*[:=]\s*[^&\s"'<>]+/gi, (match) => `${match.split(/[:=]/, 1)[0]}=[redacted]`)
+  redacted = redacted.replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*/gi, '[redacted-authorization]')
+  redacted = redacted.replace(/\/(live|movie|series|timeshift)\/[^\s"'<>]*/gi, '/$1/[redacted-stream-path]')
   redacted = redacted.replace(/((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*)[^\r\n]*/gi, '$1[redacted]')
-  return redacted.slice(0, 8000)
+  return redacted.slice(0, maxLength)
 }
 
 function getTranscodeResourceDetails(): Record<string, string | number | boolean | null> {
@@ -187,7 +202,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     ? ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-ac', '2']
     : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-ac', '2']
   const transcoder = spawn(executable, [
-    '-hide_banner', '-loglevel', 'verbose', '-nostdin',
+    '-hide_banner', '-loglevel', 'debug', '-nostdin',
     '-stats_period', '5', '-progress', 'pipe:2',
     ...(session.startOffsetSeconds > 0 ? ['-ss', String(session.startOffsetSeconds)] : []),
     '-fflags', '+genpts+discardcorrupt',
@@ -208,15 +223,86 @@ async function startTranscode(session: StreamSession): Promise<Response> {
   let stderrPending = ''
   let outputBytes = 0
   let lastProgressDiagnosticAt = startedAt
+  let lastOutputSampleAt = startedAt
+  let lastOutputSampleBytes = 0
+  let requestMethod: string | null = null
+  let requestStartedAt: number | null = null
+  let httpRequestCount = 0
+  let pendingHttpResponse: {
+    requestMethod: string | null
+    status: number
+    statusText: string
+    headers: Record<string, string>
+    hasHeaders: boolean
+    requestElapsedMs: number | null
+  } | null = null
+  let httpResponseCount = 0
   const transcodeProgress: Record<string, string> = {}
+  const flushHttpResponse = (): void => {
+    if (!pendingHttpResponse) return
+    httpResponseCount += 1
+    if (httpResponseCount <= 20) {
+      recordSessionDiagnostic(session, 'transcode-http-response', {
+        responseIndex: httpResponseCount,
+        requestMethod: pendingHttpResponse.requestMethod,
+        status: pendingHttpResponse.status,
+        statusText: redactDiagnosticText(pendingHttpResponse.statusText, session.upstreamUrl, 200),
+        requestElapsedMs: pendingHttpResponse.requestElapsedMs,
+        safeHeaders: JSON.stringify(pendingHttpResponse.headers),
+      })
+    }
+    pendingHttpResponse = null
+  }
   const appendDiagnosticLine = (line: string): void => {
     const text = `${redactDiagnosticText(line, session.upstreamUrl)}\n`
     stderrLength += text.length
     stderrHead = (stderrHead + text).slice(0, 8 * 1024)
     stderrTail = (stderrTail + text).slice(-MAX_TRANSCODE_DIAGNOSTIC_TEXT)
+    const requestMatch = line.match(/\brequest:\s*(GET|HEAD|POST|PUT|DELETE)\b/i)
+    if (requestMatch) {
+      flushHttpResponse()
+      requestMethod = requestMatch[1].toUpperCase()
+      requestStartedAt = Date.now()
+      httpRequestCount += 1
+      if (httpRequestCount <= 20) {
+        recordSessionDiagnostic(session, 'transcode-http-request', {
+          requestIndex: httpRequestCount,
+          requestMethod,
+        })
+      }
+    }
+    const statusMatch = line.match(/\bHTTP\/\d(?:\.\d)?\s+(\d{3})(?:\s+([^\r\n]*))?/i)
+    const statusCode = Number(statusMatch?.[1] ?? line.match(/\bhttp_code=(\d{3})\b/i)?.[1])
+    if (statusCode) {
+      if (pendingHttpResponse?.status === statusCode) {
+        pendingHttpResponse.statusText ||= (statusMatch?.[2] ?? '').trim()
+        return
+      }
+      flushHttpResponse()
+      pendingHttpResponse = {
+        requestMethod,
+        status: statusCode,
+        statusText: (statusMatch?.[2] ?? '').trim(),
+        headers: {},
+        hasHeaders: false,
+        requestElapsedMs: requestStartedAt === null ? null : Date.now() - requestStartedAt,
+      }
+      return
+    }
+    const headerMatch = line.match(/\bheader=['"]?([A-Za-z0-9-]+):\s*(.*?)['"]?\s*$/i)
+      ?? line.match(/^\s*(?:\[[^\]]+\]\s*)?([A-Za-z0-9-]+):\s*(.*?)\s*$/)
+    if (!pendingHttpResponse) return
+    if (headerMatch) {
+      pendingHttpResponse.hasHeaders = true
+      const name = headerMatch[1].toLowerCase()
+      const value = redactDiagnosticText(headerMatch[2].replace(/['"]\s*$/, ''), session.upstreamUrl, 500)
+      if (SAFE_HTTP_RESPONSE_HEADERS.has(name)) pendingHttpResponse.headers[name] = value
+      return
+    }
+    if (pendingHttpResponse.hasHeaders && line.trim()) flushHttpResponse()
   }
   transcoder.stderr?.on('data', (chunk: Buffer) => {
-    const lines = (stderrPending + chunk.toString('utf8')).split(/\r?\n/)
+    const lines = (stderrPending + chunk.toString('utf8')).split(/[\r\n]+/)
     const pending = lines.pop() ?? ''
     stderrPending = pending.length <= MAX_TRANSCODE_DIAGNOSTIC_TEXT ? pending : ''
     if (pending.length > MAX_TRANSCODE_DIAGNOSTIC_TEXT) {
@@ -231,12 +317,19 @@ async function startTranscode(session: StreamSession): Promise<Response> {
       transcodeProgress[key] = line.slice(separator + 1)
       if (key !== 'progress') continue
       const now = Date.now()
-      if (now - lastProgressDiagnosticAt < 15_000 && transcodeProgress.progress !== 'end') continue
+      if (now - lastProgressDiagnosticAt < 5_000 && transcodeProgress.progress !== 'end') continue
       lastProgressDiagnosticAt = now
+      const outputBytesPerSecond = now > lastOutputSampleAt
+        ? Math.max(0, Math.round((outputBytes - lastOutputSampleBytes) * 1000 / (now - lastOutputSampleAt)))
+        : 0
+      lastOutputSampleAt = now
+      lastOutputSampleBytes = outputBytes
       recordSessionDiagnostic(session, 'transcode-progress', {
         ...transcodeProgress,
         outputBytes,
+        outputBytesPerSecond,
         ...getTranscodeResourceDetails(),
+        ffmpegLogTail: redactDiagnosticText(stderrTail.slice(-2000), session.upstreamUrl, 2000),
       })
     }
   })
@@ -258,6 +351,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
   transcoder.once('close', (code, signal) => {
     if (stderrPending) appendDiagnosticLine(stderrPending)
     stderrPending = ''
+    flushHttpResponse()
     const stderr = stderrLength > MAX_TRANSCODE_DIAGNOSTIC_TEXT
       ? `${stderrHead}\n[... FFmpeg diagnostics truncated ...]\n${stderrTail}`
       : stderrTail
@@ -270,7 +364,6 @@ async function startTranscode(session: StreamSession): Promise<Response> {
         elapsedMs: Date.now() - startedAt,
         ...transcodeProgress,
         ...getTranscodeResourceDetails(),
-        stderr: redactDiagnosticText(stderr, session.upstreamUrl),
       })
     }
     if (outputMuxFailed || code !== 0 && signal === null) {
@@ -282,7 +375,6 @@ async function startTranscode(session: StreamSession): Promise<Response> {
         muxerError: outputMuxFailed,
         ...transcodeProgress,
         ...getTranscodeResourceDetails(),
-        stderr: redactDiagnosticText(stderr, session.upstreamUrl),
       })
     }
     recordSessionDiagnostic(session, 'transcode-process-closed', {
@@ -294,7 +386,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
       outputMuxFailed,
       ...transcodeProgress,
       ...getTranscodeResourceDetails(),
-      stderr: redactDiagnosticText(stderr, session.upstreamUrl),
+      stderr: redactDiagnosticText(stderr, session.upstreamUrl, MAX_REDACTED_TRANSCODE_LOG_LENGTH),
     })
     if (session.transcoder === transcoder) session.transcoder = undefined
   })
@@ -314,7 +406,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
       outputBytes,
       ...transcodeProgress,
       ...getTranscodeResourceDetails(),
-      stderr: redactDiagnosticText(`${stderrTail}\n${stderrPending}`, session.upstreamUrl),
+      stderr: redactDiagnosticText(`${stderrTail}\n${stderrPending}`, session.upstreamUrl, MAX_REDACTED_TRANSCODE_LOG_LENGTH),
     })
     if (!processStarted) {
       resolveStartup(false)

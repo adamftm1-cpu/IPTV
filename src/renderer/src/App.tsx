@@ -263,6 +263,12 @@ function App(): JSX.Element {
   const playbackDiagnosticTokensRef = useRef<string[]>([])
   const playbackDiagnosticsStartedAtRef = useRef(Date.now())
   const playbackDiagnosticsDroppedRef = useRef(0)
+  const playbackSampleBaselineRef = useRef<{
+    sampledAt: number
+    currentTime: number
+    totalVideoFrames: number | null
+    droppedVideoFrames: number | null
+  } | null>(null)
   const [diagnosticExporting, setDiagnosticExporting] = useState(false)
   const stallTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const automaticStallRetriesRef = useRef(0)
@@ -285,6 +291,13 @@ function App(): JSX.Element {
   ): void {
     const activePlayback = activePlaybackRef.current
     const video = videoRef.current
+    const buffered = video ? Array.from({ length: video.buffered.length }, (_, index) => ({
+      start: video.buffered.start(index),
+      end: video.buffered.end(index),
+    })) : []
+    const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : 0
+    const quality = video?.getVideoPlaybackQuality()
+    const currentRange = buffered.find((range) => currentTime >= range.start && currentTime <= range.end)
     const entry: PlaybackDiagnosticEntry = {
       timestamp: new Date().toISOString(),
       elapsedMs: Date.now() - playbackDiagnosticsStartedAtRef.current,
@@ -299,7 +312,7 @@ function App(): JSX.Element {
       } : {}),
       ...(video ? {
         media: {
-          currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
+          currentTime,
           duration: Number.isFinite(video.duration) ? video.duration : null,
           paused: video.paused,
           ended: video.ended,
@@ -307,10 +320,10 @@ function App(): JSX.Element {
           readyState: video.readyState,
           networkState: video.networkState,
           errorCode: video.error?.code ?? null,
-          buffered: Array.from({ length: video.buffered.length }, (_, index) => ({
-            start: video.buffered.start(index),
-            end: video.buffered.end(index),
-          })),
+          buffered,
+          bufferedAheadSeconds: currentRange ? Math.max(0, currentRange.end - currentTime) : null,
+          totalVideoFrames: quality?.totalVideoFrames ?? null,
+          droppedVideoFrames: quality?.droppedVideoFrames ?? null,
         },
       } : {}),
       ...(details ? { details } : {}),
@@ -338,7 +351,7 @@ function App(): JSX.Element {
         .sort((left, right) => left.timestamp.localeCompare(right.timestamp))
       const contents = JSON.stringify({
         application: 'IPTV',
-        schemaVersion: 2,
+        schemaVersion: 3,
         exportedAt: new Date().toISOString(),
         sampleIntervalMs: 1000,
         maxRendererEntries: PLAYBACK_DIAGNOSTIC_LIMIT,
@@ -346,7 +359,7 @@ function App(): JSX.Element {
         droppedEntryCount: playbackDiagnosticsDroppedRef.current,
         credentialsIncluded: false,
         fullStreamUrlsIncluded: false,
-        providerDataIncluded: 'Provider response status and allowlisted headers; sanitized FFmpeg input diagnostics, progress and errors; aggregate system resource samples; response bodies, credentials and full stream URLs excluded',
+        providerDataIncluded: 'FFmpeg HTTP status and allowlisted response headers; sanitized bounded FFmpeg debug diagnostics; transcode throughput and host resource samples; renderer buffer, playhead and video-frame samples; response bodies, credentials and full stream URLs excluded',
         entries,
       }, null, 2)
       const saved = await window.desktop.exportPlaybackDiagnostics(contents)
@@ -613,8 +626,43 @@ function App(): JSX.Element {
       playback.session.token,
     ].slice(-20)
     recordPlaybackDiagnostic('playback-session-active')
-    const sampler = setInterval(() => recordPlaybackDiagnostic('sample'), 1000)
-    return () => clearInterval(sampler)
+    let expectedSampleAt = performance.now() + 1000
+    const sampler = setInterval(() => {
+      const sampledAt = performance.now()
+      const video = videoRef.current
+      const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : 0
+      const quality = video?.getVideoPlaybackQuality()
+      const baseline = playbackSampleBaselineRef.current
+      const intervalMs = baseline ? sampledAt - baseline.sampledAt : null
+      const frameDelta = baseline && quality
+        ? quality.totalVideoFrames - (baseline.totalVideoFrames ?? quality.totalVideoFrames)
+        : null
+      const droppedFrameDelta = baseline && quality
+        ? quality.droppedVideoFrames - (baseline.droppedVideoFrames ?? quality.droppedVideoFrames)
+        : null
+      recordPlaybackDiagnostic('sample', {
+        sampleIntervalMs: intervalMs === null ? null : Math.round(intervalMs),
+        sampleTimerDelayMs: Math.max(0, Math.round(sampledAt - expectedSampleAt)),
+        playheadDeltaSeconds: baseline ? Math.round((currentTime - baseline.currentTime) * 1000) / 1000 : null,
+        videoFrameDelta: frameDelta,
+        droppedFrameDelta,
+        videoFramesPerSecond: frameDelta !== null && intervalMs && intervalMs > 0
+          ? Math.round(frameDelta * 100_000 / intervalMs) / 100
+          : null,
+      })
+      playbackSampleBaselineRef.current = {
+        sampledAt,
+        currentTime,
+        totalVideoFrames: quality?.totalVideoFrames ?? null,
+        droppedVideoFrames: quality?.droppedVideoFrames ?? null,
+      }
+      expectedSampleAt = sampledAt + 1000
+    }, 1000)
+    playbackSampleBaselineRef.current = null
+    return () => {
+      clearInterval(sampler)
+      playbackSampleBaselineRef.current = null
+    }
   }, [playback?.session.token])
 
   useEffect(() => {
