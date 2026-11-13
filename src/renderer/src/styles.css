@@ -272,6 +272,7 @@ h1 { margin-bottom: 7px; color: #f2f4ee; font-size: 29px; font-weight: 600; line
 .video-column { min-width: 0; }
 .video-frame { position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; display: grid; place-items: center; border: 1px solid #252b26; border-radius: 4px; background: #050605; }
 .video-frame video { width: 100%; height: 100%; display: block; background: #050605; object-fit: contain; }
+.video-buffering-overlay { position: absolute; z-index: 1; inset: 0; display: flex; align-items: center; justify-content: center; gap: 9px; color: #e4e9df; background: #05060580; font-size: 11px; pointer-events: none; }
 .embedded-subtitle-overlay { position: absolute; z-index: 1; right: 8%; bottom: clamp(54px, 12%, 96px); left: 8%; max-height: 35%; overflow: hidden; color: #fff; font-size: clamp(16px, 2.6vw, 30px); font-weight: 650; line-height: 1.35; text-align: center; text-shadow: 0 2px 3px #000, 1px 0 2px #000, -1px 0 2px #000; white-space: pre-line; pointer-events: none; }
 .video-frame:fullscreen { width: 100vw; height: 100vh; aspect-ratio: auto; border: 0; border-radius: 0; }
 .video-frame:fullscreen.controls-hidden { cursor: none; }

@@ -1,18 +1,24 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import {
-  canAutomaticallyResumeTruncatedTranscode,
-  MAX_AUTOMATIC_TRUNCATED_READ_RETRIES,
+  canAutomaticallyRecoverTranscode,
+  isClearlyPrematureTranscodeEnd,
+  MAX_AUTOMATIC_TRANSCODE_RECOVERY_ATTEMPTS,
 } from '../src/shared/playbackRecoveryPolicy.ts'
 
-test('resumes only a confirmed truncated transcode while retry capacity remains', () => {
-  assert.equal(canAutomaticallyResumeTruncatedTranscode(false, 0), false)
-  assert.equal(canAutomaticallyResumeTruncatedTranscode(true, 0), true)
-  assert.equal(canAutomaticallyResumeTruncatedTranscode(true, 1), true)
-  assert.equal(canAutomaticallyResumeTruncatedTranscode(true, MAX_AUTOMATIC_TRUNCATED_READ_RETRIES), false)
+test('recovers confirmed truncation and clearly premature clean EOF while capacity remains', () => {
+  assert.equal(canAutomaticallyRecoverTranscode(false, 0, 0), false)
+  assert.equal(canAutomaticallyRecoverTranscode(true, 0, 0), true)
+  assert.equal(canAutomaticallyRecoverTranscode(false, 31, 0), true)
+  assert.equal(canAutomaticallyRecoverTranscode(false, 30, 0), false)
+  assert.equal(canAutomaticallyRecoverTranscode(true, 0, 1), true)
+  assert.equal(canAutomaticallyRecoverTranscode(false, 31, MAX_AUTOMATIC_TRANSCODE_RECOVERY_ATTEMPTS), false)
 })
 
-test('does not resume for invalid retry counts', () => {
-  assert.equal(canAutomaticallyResumeTruncatedTranscode(true, -1), false)
-  assert.equal(canAutomaticallyResumeTruncatedTranscode(true, Number.NaN), false)
+test('does not recover when the expected remaining time is unknown or retry count is invalid', () => {
+  assert.equal(isClearlyPrematureTranscodeEnd(Number.NaN), false)
+  assert.equal(isClearlyPrematureTranscodeEnd(Number.POSITIVE_INFINITY), false)
+  assert.equal(canAutomaticallyRecoverTranscode(false, Number.NaN, 0), false)
+  assert.equal(canAutomaticallyRecoverTranscode(true, 0, -1), false)
+  assert.equal(canAutomaticallyRecoverTranscode(true, 0, Number.NaN), false)
 })
