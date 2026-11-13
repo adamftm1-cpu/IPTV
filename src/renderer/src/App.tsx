@@ -367,7 +367,7 @@ function App(): JSX.Element {
         droppedEntryCount: playbackDiagnosticsDroppedRef.current,
         credentialsIncluded: false,
         fullStreamUrlsIncluded: false,
-        providerDataIncluded: 'FFmpeg HTTP status and allowlisted response headers; configured playback-header presence only; sanitized bounded FFmpeg debug diagnostics; MPEG-TS error categories and early-EOF recovery events; transcode throughput and host resource samples; renderer buffer, playhead and video-frame samples; response bodies, credentials, playback-header values and full stream URLs excluded',
+        providerDataIncluded: 'FFmpeg HTTP status and allowlisted response headers; configured playback-header presence only; FFmpeg version and exit details; sanitized bounded debug and packet-timestamp diagnostics; request and response-body cancellation state; MPEG-TS error categories and early-EOF recovery events; transcode throughput and host resource samples; renderer buffer, playhead and video-frame samples; response bodies, credentials, playback-header values and full stream URLs excluded',
         entries,
       }, null, 2)
       const saved = await window.desktop.exportPlaybackDiagnostics(contents)

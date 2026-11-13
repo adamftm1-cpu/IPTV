@@ -6,6 +6,7 @@ import { Readable } from 'node:stream'
 import ffmpegPath from 'ffmpeg-static'
 import { SUBTITLE_WINDOW_SECONDS, type PlaybackDiagnosticEntry, type PlaybackMediaDetails, type PlaybackRequest, type PlaybackSession, type PlaybackTrack, type ProviderPlaybackHeaders } from '../shared/provider'
 import { getPlaybackHeaders, redactPlaybackHeaderValues } from '../shared/playbackHeaders'
+import { appendFfmpegTimestampDiagnostic, getFfmpegInputReadStatus, getFfmpegMuxerError, getFfmpegVersion } from '../shared/transcodeDiagnostics'
 import { loadChannelArchiveEpg, loadChannelEpg, loadSeriesEpisodes } from './provider'
 import { readProviderCredentials } from './provider'
 
@@ -215,7 +216,7 @@ function getTranscodeResourceDetails(): Record<string, string | number | boolean
   }
 }
 
-async function startTranscode(session: StreamSession): Promise<Response> {
+async function startTranscode(session: StreamSession, requestSignal: AbortSignal): Promise<Response> {
   const executable = resolveFfmpegPath()
   if (!executable) return new Response('MKV transcoding is unavailable.', { status: 501, headers: corsHeaders() })
 
@@ -226,7 +227,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     ? ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-ac', '2']
     : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-ac', '2']
   const transcoder = spawn(executable, [
-    '-hide_banner', '-loglevel', 'debug', '-nostdin',
+    '-loglevel', 'debug', '-debug_ts', '-nostdin',
     '-stats_period', '5', '-progress', 'pipe:2',
     ...(session.startOffsetSeconds > 0 ? ['-ss', String(session.startOffsetSeconds)] : []),
     '-fflags', '+genpts+discardcorrupt',
@@ -263,6 +264,12 @@ async function startTranscode(session: StreamSession): Promise<Response> {
   } | null = null
   let httpResponseCount = 0
   const transcodeProgress: Record<string, string> = {}
+  const timestampDiagnostics: string[] = []
+  let ffmpegVersion: string | null = null
+  let lastMuxerError: string | null = null
+  let requestSignalAborted = false
+  let responseBodyCancelled = false
+  let cancellationOrigin: 'request-abort' | 'response-body-cancel' | null = null
   const flushHttpResponse = (): void => {
     if (!pendingHttpResponse) return
     httpResponseCount += 1
@@ -279,6 +286,15 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     pendingHttpResponse = null
   }
   const appendDiagnosticLine = (line: string): void => {
+    ffmpegVersion ??= getFfmpegVersion(line)
+    appendFfmpegTimestampDiagnostic(
+      timestampDiagnostics,
+      redactDiagnosticText(line, session.upstreamUrl, 600, session.requestHeaders),
+    )
+    const muxerError = getFfmpegMuxerError(line)
+    if (muxerError) {
+      lastMuxerError = redactDiagnosticText(muxerError, session.upstreamUrl, 500, session.requestHeaders)
+    }
     const text = `${redactDiagnosticText(line, session.upstreamUrl, 8000, session.requestHeaders)}\n`
     stderrLength += text.length
     stderrHead = (stderrHead + text).slice(0, 8 * 1024)
@@ -363,13 +379,20 @@ async function startTranscode(session: StreamSession): Promise<Response> {
       outputBytes,
       elapsedMs: Date.now() - startedAt,
       progress: transcodeProgress.progress ?? null,
+      readableEnded: transcoder.stdout?.readableEnded ?? false,
+      requestSignalAborted,
+      responseBodyCancelled,
+      cancellationOrigin,
     })
   })
   transcoder.stdout?.on('error', (error: Error) => {
     recordSessionDiagnostic(session, 'transcode-output-error', {
       errorName: error.name,
-      errorMessage: error.message.slice(0, 500),
+      errorMessage: redactDiagnosticText(error.message, session.upstreamUrl, 500, session.requestHeaders),
       outputBytes,
+      requestSignalAborted,
+      responseBodyCancelled,
+      cancellationOrigin,
       ...transcodeProgress,
     })
   })
@@ -383,10 +406,19 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     const inputTruncated = /stream ends prematurely|error during demuxing|error retrieving a packet|input\/output error|i\/o error/i.test(stderr)
     const outputMuxFailed = /error submitting a packet to the muxer|error muxing a packet|error writing trailer|error closing file/i.test(stderr)
     const exitCode = code !== null && code > 0x7fffffff ? code - 0x1_0000_0000 : code
+    const failureDetails = {
+      ffmpegVersion,
+      inputReadStatus: getFfmpegInputReadStatus(stderr, inputTruncated),
+      lastMuxerError,
+      requestSignalAborted,
+      responseBodyCancelled,
+      cancellationOrigin,
+    }
     if (inputTruncated) {
       recordSessionDiagnostic(session, 'transcode-input-truncated', {
         outputBytes,
         elapsedMs: Date.now() - startedAt,
+        ...failureDetails,
         ...transcodeProgress,
         ...getTranscodeResourceDetails(),
       })
@@ -398,6 +430,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
         outputBytes,
         elapsedMs: Date.now() - startedAt,
         muxerError: outputMuxFailed,
+        ...failureDetails,
         ...transcodeProgress,
         ...getTranscodeResourceDetails(),
       })
@@ -409,6 +442,10 @@ async function startTranscode(session: StreamSession): Promise<Response> {
       elapsedMs: Date.now() - startedAt,
       inputTruncated,
       outputMuxFailed,
+      ...failureDetails,
+      ...((outputMuxFailed || code !== 0 && signal === null) ? {
+        timestampDiagnostics: JSON.stringify(timestampDiagnostics),
+      } : {}),
       ...transcodeProgress,
       ...getTranscodeResourceDetails(),
       stderr: redactDiagnosticText(stderr, session.upstreamUrl, MAX_REDACTED_TRANSCODE_LOG_LENGTH, session.requestHeaders),
@@ -448,13 +485,64 @@ async function startTranscode(session: StreamSession): Promise<Response> {
   const headers = corsHeaders()
   headers.set('Content-Type', 'video/mp2t')
   headers.set('Cache-Control', 'no-store')
-  const body = Readable.toWeb(transcoder.stdout!) as ReadableStream<Uint8Array>
-  const measuredBody = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      outputBytes += chunk.byteLength
-      controller.enqueue(chunk)
+  const sourceBody = Readable.toWeb(transcoder.stdout!) as ReadableStream<Uint8Array>
+  const reader = sourceBody.getReader()
+  let cancellationPromise: Promise<void> | null = null
+  let removeRequestAbortListener = (): void => {}
+  const cancelOutput = (origin: 'request-abort' | 'response-body-cancel'): Promise<void> => {
+    if (cancellationPromise) return cancellationPromise
+
+    cancellationOrigin = origin
+    requestSignalAborted ||= origin === 'request-abort'
+    responseBodyCancelled ||= origin === 'response-body-cancel'
+    recordSessionDiagnostic(session, origin === 'request-abort'
+      ? 'transcode-request-aborted'
+      : 'transcode-response-body-cancelled', {
+      outputBytes,
+      processRunning: transcoder.exitCode === null && transcoder.signalCode === null,
+    })
+    removeRequestAbortListener()
+    cancellationPromise = reader.cancel().then(() => {
+      if (transcoder.exitCode !== null || transcoder.signalCode !== null || transcoder.killed) return
+      const killRequested = transcoder.kill()
+      recordSessionDiagnostic(session, 'transcode-process-cancel-requested', { origin, killRequested })
+    }).catch((error: unknown) => {
+      recordSessionDiagnostic(session, 'transcode-response-cancel-failed', {
+        origin,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      })
+      if (transcoder.exitCode === null && transcoder.signalCode === null && !transcoder.killed) {
+        const killRequested = transcoder.kill()
+        recordSessionDiagnostic(session, 'transcode-process-cancel-requested', { origin, killRequested })
+      }
+    })
+    return cancellationPromise
+  }
+  const onRequestAbort = (): void => { void cancelOutput('request-abort') }
+  removeRequestAbortListener = () => requestSignal.removeEventListener('abort', onRequestAbort)
+  requestSignal.addEventListener('abort', onRequestAbort, { once: true })
+  if (requestSignal.aborted) onRequestAbort()
+  const measuredBody = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read()
+        if (done) {
+          removeRequestAbortListener()
+          reader.releaseLock()
+          if (controller.desiredSize !== null) controller.close()
+          return
+        }
+        outputBytes += value.byteLength
+        if (controller.desiredSize !== null) controller.enqueue(value)
+      } catch (error) {
+        removeRequestAbortListener()
+        if (controller.desiredSize !== null) controller.error(error)
+      }
     },
-  }))
+    cancel() {
+      return cancelOutput('response-body-cancel')
+    },
+  })
   return new Response(measuredBody, { headers })
 }
 
@@ -543,7 +631,7 @@ export function registerPlaybackProtocol(): void {
     try {
       if (session.transcodeMode) {
         recordSessionDiagnostic(session, 'transcode-request-received')
-        return await startTranscode(session)
+        return await startTranscode(session, request.signal)
       }
       const headers = new Headers()
       providerRequestHeaders(session.requestHeaders).forEach((value, name) => headers.set(name, value))
