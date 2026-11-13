@@ -34,6 +34,10 @@ import {
   VolumeX,
 } from 'lucide-react'
 import { SUBTITLE_WINDOW_SECONDS, type PlaybackDiagnosticEntry, type PlaybackMediaDetails, type PlaybackRequest, type PlaybackSession, type PlaybackTrack, type ProviderCatalog, type ProviderCatalogItem, type ProviderContentKind, type ProviderEpgProgram, type ProviderEpisode, type ProviderLoadPhase, type ProviderLoadProgress, type ProviderLoadStatus, type ProviderMediaInfo, type ProviderStatus } from '../../shared/provider'
+import {
+  canAutomaticallyResumeTruncatedTranscode,
+  MAX_AUTOMATIC_TRUNCATED_READ_RETRIES,
+} from '../../shared/playbackRecoveryPolicy'
 
 type Section = 'Discover' | 'Live TV' | "What's on" | 'Movies' | 'Series' | 'Catch-up' | 'My list' | 'Search'
 type Program = { title: string; kind: 'Live' | 'Movie' | 'Series'; detail: string; art: string; category: string; archiveAvailable: boolean; providerItem: boolean; catalogItem?: ProviderCatalogItem }
@@ -244,6 +248,9 @@ function App(): JSX.Element {
   const [archiveDate, setArchiveDate] = useState('')
   const [connecting, setConnecting] = useState(false)
   const [loginError, setLoginError] = useState('')
+  const [savingPlaybackHeaders, setSavingPlaybackHeaders] = useState(false)
+  const [playbackHeaderError, setPlaybackHeaderError] = useState('')
+  const [playbackHeaderNotice, setPlaybackHeaderNotice] = useState('')
   const [serverUrlDraft, setServerUrlDraft] = useState('')
   const videoRef = useRef<HTMLVideoElement>(null)
   const hlsRef = useRef<Hls | null>(null)
@@ -272,6 +279,7 @@ function App(): JSX.Element {
   const [diagnosticExporting, setDiagnosticExporting] = useState(false)
   const stallTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const automaticStallRetriesRef = useRef(0)
+  const automaticTruncatedReadRetriesRef = useRef(0)
   const reconnectingPlaybackRef = useRef(false)
   const playbackStartedRef = useRef(false)
   const [playbackBuffering, setPlaybackBuffering] = useState(false)
@@ -359,7 +367,7 @@ function App(): JSX.Element {
         droppedEntryCount: playbackDiagnosticsDroppedRef.current,
         credentialsIncluded: false,
         fullStreamUrlsIncluded: false,
-        providerDataIncluded: 'FFmpeg HTTP status and allowlisted response headers; sanitized bounded FFmpeg debug diagnostics; transcode throughput and host resource samples; renderer buffer, playhead and video-frame samples; response bodies, credentials and full stream URLs excluded',
+        providerDataIncluded: 'FFmpeg HTTP status and allowlisted response headers; configured playback-header presence only; sanitized bounded FFmpeg debug diagnostics; MPEG-TS error categories and early-EOF recovery events; transcode throughput and host resource samples; renderer buffer, playhead and video-frame samples; response bodies, credentials, playback-header values and full stream URLs excluded',
         entries,
       }, null, 2)
       const saved = await window.desktop.exportPlaybackDiagnostics(contents)
@@ -809,8 +817,20 @@ function App(): JSX.Element {
             } : {}),
           },
         )
-        transportStream.on(mpegts.Events.ERROR, (type) => {
-          recordPlaybackDiagnostic('mpegts-error', { type })
+        transportStream.on(mpegts.Events.RECOVERED_EARLY_EOF, () => {
+          recordPlaybackDiagnostic('mpegts-recovered-early-eof')
+        })
+        transportStream.on(mpegts.Events.ERROR, (type, details, info) => {
+          const errorInfo = info && typeof info === 'object' ? info as Record<string, unknown> : null
+          const infoCode = typeof errorInfo?.code === 'number' && Number.isFinite(errorInfo.code)
+            ? errorInfo.code
+            : null
+          recordPlaybackDiagnostic('mpegts-error', {
+            type,
+            details: typeof details === 'string' ? details.slice(0, 128) : '',
+            infoType: info === null ? 'null' : typeof info,
+            infoCode,
+          })
           if (type === mpegts.ErrorTypes.NETWORK_ERROR) {
             attemptAutomaticPlaybackReconnect('mpegts-network-error')
           } else if (type === mpegts.ErrorTypes.MEDIA_ERROR && playback.session.transcodeMode !== 'full') {
@@ -1056,6 +1076,28 @@ function App(): JSX.Element {
     }
   }
 
+  async function savePlaybackHeaders(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault()
+    const values = new FormData(event.currentTarget)
+    setSavingPlaybackHeaders(true)
+    setPlaybackHeaderError('')
+    setPlaybackHeaderNotice('')
+
+    try {
+      const status = await window.desktop.updateProviderPlaybackHeaders({
+        userAgent: String(values.get('userAgent') ?? ''),
+        referer: String(values.get('referer') ?? ''),
+        origin: String(values.get('origin') ?? ''),
+      })
+      setProviderStatus(status)
+      setPlaybackHeaderNotice('Playback headers saved. Reopen the stream to apply them.')
+    } catch (error) {
+      setPlaybackHeaderError(error instanceof Error ? error.message : 'Playback headers could not be saved.')
+    } finally {
+      setSavingPlaybackHeaders(false)
+    }
+  }
+
   async function removeProvider(): Promise<void> {
     try {
       const status = await window.desktop.disconnectProvider()
@@ -1172,7 +1214,10 @@ function App(): JSX.Element {
     const originalToken = playback.session.token
     const position = currentPlaybackPosition(playback)
     const request = requestAtCurrentPosition(playback, position)
-    if (!automatic) automaticStallRetriesRef.current = 0
+    if (!automatic) {
+      automaticStallRetriesRef.current = 0
+      automaticTruncatedReadRetriesRef.current = 0
+    }
     if (stallTimeoutRef.current) clearTimeout(stallTimeoutRef.current)
     stallTimeoutRef.current = null
     setPlaybackBuffering(false)
@@ -1263,8 +1308,22 @@ function App(): JSX.Element {
     }
     void window.desktop.getPlaybackDiagnostics(token).then((entries) => {
       if (playbackTokenRef.current !== token) return
-      if (entries.some((entry) => entry.event === 'transcode-input-truncated' || entry.event === 'transcode-output-failed')) {
-        setPlaybackError('The stream or transcoder stopped before the movie finished. Retry from your last position.')
+      const inputTruncated = entries.some((entry) => entry.event === 'transcode-input-truncated')
+      const outputFailed = entries.some((entry) => entry.event === 'transcode-output-failed')
+      if (canAutomaticallyResumeTruncatedTranscode(inputTruncated, automaticTruncatedReadRetriesRef.current)) {
+        automaticTruncatedReadRetriesRef.current += 1
+        recordPlaybackDiagnostic('automatic-reconnect-triggered', {
+          reason: 'transcode-input-truncated',
+          attempt: automaticTruncatedReadRetriesRef.current,
+        })
+        void reconnectCurrentPlayback(true)
+      } else if (inputTruncated || outputFailed) {
+        if (inputTruncated) {
+          recordPlaybackDiagnostic('automatic-reconnect-limit-reached', { reason: 'transcode-input-truncated' })
+          setPlaybackError(`The stream ended early after ${MAX_AUTOMATIC_TRUNCATED_READ_RETRIES} automatic resume attempts. Retry from your last position.`)
+        } else {
+          setPlaybackError('The stream or transcoder stopped before playback finished. Retry from your last position.')
+        }
       } else {
         removeWatchProgress(progressKey)
       }
@@ -1327,6 +1386,7 @@ function App(): JSX.Element {
     setTrackDiscoveryLoading(false)
     audioFallbackAttempted.current = false
     videoFallbackAttempted.current = false
+    automaticTruncatedReadRetriesRef.current = 0
     setChannelEpg([])
     setEpgError('')
     setEpgLoading(item.kind === 'live' && !catchupProgram)
@@ -2157,6 +2217,15 @@ function App(): JSX.Element {
           <p className="eyebrow">PROVIDER ACCOUNT</p><h2 id="login-title">You're connected.</h2>
           <p className="modal-copy">Your provider account is connected on this PC.</p>
           <div className="connected-account"><Check size={15} /><span>Connected as <strong>{providerStatus.username}</strong></span></div>
+          <p className="modal-copy playback-headers-copy">If your provider requires custom stream headers, set them here. Values are encrypted with your login and never included in playback diagnostics.</p>
+          <form className="login-form" onSubmit={savePlaybackHeaders}>
+            <label>User-Agent<input autoComplete="off" defaultValue={providerStatus.playbackHeaders?.userAgent ?? ''} maxLength={1024} name="userAgent" placeholder="Optional" /></label>
+            <label>Referer<input autoComplete="off" defaultValue={providerStatus.playbackHeaders?.referer ?? ''} maxLength={1024} name="referer" placeholder="https://provider.example/" type="url" /></label>
+            <label>Origin<input autoComplete="off" defaultValue={providerStatus.playbackHeaders?.origin ?? ''} maxLength={1024} name="origin" placeholder="https://provider.example" type="url" /></label>
+            {playbackHeaderError && <p className="form-error" role="alert">{playbackHeaderError}</p>}
+            {playbackHeaderNotice && <p className="header-save-notice" role="status">{playbackHeaderNotice}</p>}
+            <button className="submit-button" disabled={savingPlaybackHeaders} type="submit">{savingPlaybackHeaders ? 'Saving…' : 'Save playback headers'}</button>
+          </form>
           <button className="disconnect-button" onClick={() => void removeProvider()} type="button">Log out and remove saved login</button>
         </> : <>
           <p className="eyebrow">PROVIDER CONNECTION</p><h2 id="login-title">Bring your channels in.</h2><p className="modal-copy">Use the Xtream Codes details supplied by your provider. We verify them with its player API before saving.</p>

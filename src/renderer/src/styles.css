@@ -200,12 +200,14 @@ h1 { margin-bottom: 7px; color: #f2f4ee; font-size: 29px; font-weight: 600; line
 .toast { position: fixed; z-index: 9; right: 22px; bottom: 45px; max-width: min(430px, calc(100vw - 40px)); padding: 12px 13px; display: flex; align-items: center; gap: 14px; border: 1px solid #414a3c; border-radius: 4px; color: #e2e8dc; background: #1b211bcc; box-shadow: 0 8px 34px #0006; backdrop-filter: blur(16px); font-size: 11px; animation: enter .2s ease-out; }
 .toast button { width: 23px; height: 23px; flex: 0 0 23px; display: grid; place-items: center; border: 0; color: #a4ada0; background: transparent; cursor: pointer; }
 .modal-backdrop { position: fixed; z-index: 10; inset: 0; padding: 24px; display: grid; place-items: center; background: #070907c9; backdrop-filter: blur(8px); animation: enter .18s ease-out; }
-.login-modal { width: min(420px, 100%); padding: 25px; border: 1px solid #3a433a; border-radius: 6px; background: #171c18; box-shadow: 0 24px 80px #0009; animation: rise-in .24s ease-out; }
+.login-modal { width: min(420px, 100%); max-height: calc(100vh - 48px); overflow-y: auto; padding: 25px; border: 1px solid #3a433a; border-radius: 6px; background: #171c18; box-shadow: 0 24px 80px #0009; animation: rise-in .24s ease-out; }
 .modal-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 22px; }
 .modal-icon { width: 35px; height: 35px; display: grid; place-items: center; border: 1px solid #59654b; border-radius: 5px; color: var(--lime); background: #293023; }
 .login-modal .eyebrow { margin-bottom: 8px; color: #a6b394; }
 .login-modal h2 { margin-bottom: 7px; color: #f0f3eb; font-size: 21px; font-weight: 600; }
 .modal-copy { margin-bottom: 19px; color: #929b90; font-size: 11px; line-height: 1.6; }
+.playback-headers-copy { margin-bottom: 12px; }
+.header-save-notice { margin: 0; color: var(--lime); font-size: 10px; line-height: 1.5; }
 .connected-account { display: flex; align-items: center; gap: 8px; margin: -5px 0 15px; color: var(--lime); font-size: 10px; }
 .connected-account strong { color: #e8ece4; }
 .login-form { display: grid; gap: 12px; }

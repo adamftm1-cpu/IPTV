@@ -1,4 +1,10 @@
-export interface ProviderCredentials {
+export interface ProviderPlaybackHeaders {
+  userAgent?: string
+  referer?: string
+  origin?: string
+}
+
+export interface ProviderCredentials extends ProviderPlaybackHeaders {
   serverUrl: string
   username: string
   password: string
@@ -11,6 +17,7 @@ export interface ProviderStatus {
   serverUrl?: string
   username?: string
   serverTimezone?: string
+  playbackHeaders?: ProviderPlaybackHeaders
   message?: string
 }
 
@@ -160,6 +167,7 @@ export interface PlaybackDiagnosticEntry {
 export interface DesktopBridge {
   connectProvider(credentials: ProviderCredentials): Promise<ProviderStatus>
   getProviderStatus(): Promise<ProviderStatus>
+  updateProviderPlaybackHeaders(headers: ProviderPlaybackHeaders): Promise<ProviderStatus>
   disconnectProvider(): Promise<ProviderStatus>
   loadStartupCatalog(onProgress: (progress: ProviderLoadProgress) => void): Promise<ProviderCatalog>
   openPlayback(request: PlaybackRequest): Promise<PlaybackSession>

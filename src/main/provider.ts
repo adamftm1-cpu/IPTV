@@ -2,6 +2,7 @@ import { app, safeStorage } from 'electron'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { ProviderCatalog, ProviderCatalogItem, ProviderCategory, ProviderContentKind, ProviderCredentials, ProviderLoadProgress, ProviderMediaInfo, ProviderSeriesInfo, ProviderStatus } from '../shared/provider'
+import { getPlaybackHeaders, normalizePlaybackHeaders } from '../shared/playbackHeaders'
 
 interface StoredCredentials {
   version: 1
@@ -81,6 +82,7 @@ function normalizeCredentials(input: unknown): ProviderCredentials {
   const serverInput = typeof candidate.serverUrl === 'string' ? candidate.serverUrl.trim() : ''
   const username = typeof candidate.username === 'string' ? candidate.username.trim() : ''
   const password = typeof candidate.password === 'string' ? candidate.password : ''
+  const playbackHeaders = normalizePlaybackHeaders(candidate)
 
   if (!serverInput || !username || !password) {
     throw new Error('Enter your provider server URL, username, and password.')
@@ -98,7 +100,34 @@ function normalizeCredentials(input: unknown): ProviderCredentials {
   }
 
   const pathname = server.pathname.replace(/\/+$/, '').replace(/\/player_api\.php$/i, '')
-  return { serverUrl: `${server.origin}${pathname}`, username, password }
+  return { serverUrl: `${server.origin}${pathname}`, username, password, ...playbackHeaders }
+}
+
+async function saveCredentials(credentials: ProviderCredentials): Promise<void> {
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('Windows secure credential storage is unavailable, so the account cannot be saved safely.')
+  }
+
+  const path = credentialsPath()
+  const temporaryPath = `${path}.${process.pid}.tmp`
+  const encrypted = safeStorage.encryptString(JSON.stringify(credentials)).toString('base64')
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(temporaryPath, JSON.stringify({ version: 1, encrypted } satisfies StoredCredentials), 'utf8')
+  await rename(temporaryPath, path)
+}
+
+function providerStatusFromCredentials(
+  credentials: ProviderCredentials,
+  connected: boolean,
+): ProviderStatus {
+  return {
+    connected,
+    saved: true,
+    serverUrl: credentials.serverUrl,
+    username: credentials.username,
+    serverTimezone: credentials.serverTimezone,
+    playbackHeaders: getPlaybackHeaders(credentials),
+  }
 }
 
 function apiUrl(credentials: ProviderCredentials): URL {
@@ -188,12 +217,8 @@ export async function connectProvider(input: unknown): Promise<ProviderStatus> {
   const { serverTimezone } = await authenticate(credentials)
   categoryCache.clear()
 
-  const path = credentialsPath()
-  const temporaryPath = `${path}.${process.pid}.tmp`
-  const encrypted = safeStorage.encryptString(JSON.stringify({ ...credentials, serverTimezone })).toString('base64')
-  await mkdir(dirname(path), { recursive: true })
-  await writeFile(temporaryPath, JSON.stringify({ version: 1, encrypted } satisfies StoredCredentials), 'utf8')
-  await rename(temporaryPath, path)
+  const savedCredentials = { ...credentials, serverTimezone }
+  await saveCredentials(savedCredentials)
 
   return {
     connected: true,
@@ -201,7 +226,23 @@ export async function connectProvider(input: unknown): Promise<ProviderStatus> {
     serverUrl: credentials.serverUrl,
     username: credentials.username,
     serverTimezone,
+    playbackHeaders: getPlaybackHeaders(credentials),
   }
+}
+
+export async function updateProviderPlaybackHeaders(input: unknown): Promise<ProviderStatus> {
+  const credentials = await readProviderCredentials()
+  if (!credentials) throw new Error('Connect your provider account before changing playback headers.')
+
+  const playbackHeaders = normalizePlaybackHeaders(input)
+  const updatedCredentials = {
+    ...credentials,
+    userAgent: playbackHeaders.userAgent,
+    referer: playbackHeaders.referer,
+    origin: playbackHeaders.origin,
+  }
+  await saveCredentials(updatedCredentials)
+  return providerStatusFromCredentials(updatedCredentials, true)
 }
 
 export async function getProviderStatus(): Promise<ProviderStatus> {
@@ -222,6 +263,7 @@ export async function getProviderStatus(): Promise<ProviderStatus> {
       serverUrl: credentials.serverUrl,
       username: credentials.username,
       serverTimezone: serverTimezone ?? credentials.serverTimezone,
+      playbackHeaders: getPlaybackHeaders(credentials),
     }
   } catch {
     return {
@@ -229,6 +271,8 @@ export async function getProviderStatus(): Promise<ProviderStatus> {
       saved: true,
       serverUrl: credentials.serverUrl,
       username: credentials.username,
+      serverTimezone: credentials.serverTimezone,
+      playbackHeaders: getPlaybackHeaders(credentials),
       message: 'Saved account could not connect. Check your internet connection or reconnect your provider.',
     }
   }

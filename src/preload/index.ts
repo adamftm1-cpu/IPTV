@@ -1,10 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { DesktopBridge, PlaybackDiagnosticEntry, PlaybackRequest, PlaybackSession, PlaybackTrackDiscovery, ProviderCatalog, ProviderCredentials, ProviderEpgProgram, ProviderLoadProgress, ProviderMediaInfo, ProviderSeriesInfo, ProviderStatus } from '../shared/provider'
+import type { DesktopBridge, PlaybackDiagnosticEntry, PlaybackRequest, PlaybackSession, PlaybackTrackDiscovery, ProviderCatalog, ProviderCredentials, ProviderEpgProgram, ProviderLoadProgress, ProviderMediaInfo, ProviderPlaybackHeaders, ProviderSeriesInfo, ProviderStatus } from '../shared/provider'
 
 const desktop: DesktopBridge = {
 	connectProvider: (credentials: ProviderCredentials): Promise<ProviderStatus> =>
 		ipcRenderer.invoke('provider:connect', credentials),
 	getProviderStatus: (): Promise<ProviderStatus> => ipcRenderer.invoke('provider:status'),
+	updateProviderPlaybackHeaders: (headers: ProviderPlaybackHeaders): Promise<ProviderStatus> =>
+		ipcRenderer.invoke('provider:playback-headers:update', headers),
 	disconnectProvider: (): Promise<ProviderStatus> => ipcRenderer.invoke('provider:disconnect'),
 	loadStartupCatalog: (onProgress: (progress: ProviderLoadProgress) => void): Promise<ProviderCatalog> => {
 		const handleProgress = (_event: Electron.IpcRendererEvent, progress: ProviderLoadProgress): void => onProgress(progress)

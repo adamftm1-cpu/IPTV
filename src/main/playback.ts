@@ -4,12 +4,14 @@ import { randomBytes } from 'node:crypto'
 import os from 'node:os'
 import { Readable } from 'node:stream'
 import ffmpegPath from 'ffmpeg-static'
-import { SUBTITLE_WINDOW_SECONDS, type PlaybackDiagnosticEntry, type PlaybackMediaDetails, type PlaybackRequest, type PlaybackSession, type PlaybackTrack } from '../shared/provider'
+import { SUBTITLE_WINDOW_SECONDS, type PlaybackDiagnosticEntry, type PlaybackMediaDetails, type PlaybackRequest, type PlaybackSession, type PlaybackTrack, type ProviderPlaybackHeaders } from '../shared/provider'
+import { getPlaybackHeaders, redactPlaybackHeaderValues } from '../shared/playbackHeaders'
 import { loadChannelArchiveEpg, loadChannelEpg, loadSeriesEpisodes } from './provider'
 import { readProviderCredentials } from './provider'
 
 interface StreamSession {
   upstreamUrl: URL
+  requestHeaders: ProviderPlaybackHeaders
   streamResources: Map<string, URL>
   streamResourceIds: Map<string, string>
   kind: PlaybackRequest['kind']
@@ -115,6 +117,22 @@ function resolveFfmpegPath(): string | null {
   return app.isPackaged ? ffmpegPath.replace('app.asar', 'app.asar.unpacked') : ffmpegPath
 }
 
+function ffmpegHttpInputOptions(headers: ProviderPlaybackHeaders): string[] {
+  const options: string[] = []
+  if (headers.userAgent) options.push('-user_agent', headers.userAgent)
+  if (headers.referer) options.push('-referer', headers.referer)
+  if (headers.origin) options.push('-headers', `Origin: ${headers.origin}\r\n`)
+  return options
+}
+
+function providerRequestHeaders(headers: ProviderPlaybackHeaders): Headers {
+  const requestHeaders = new Headers()
+  if (headers.userAgent) requestHeaders.set('User-Agent', headers.userAgent)
+  if (headers.referer) requestHeaders.set('Referer', headers.referer)
+  if (headers.origin) requestHeaders.set('Origin', headers.origin)
+  return requestHeaders
+}
+
 function recordSessionDiagnostic(
   session: StreamSession,
   event: string,
@@ -134,11 +152,17 @@ function recordSessionDiagnostic(
   if (session.diagnostics.length > MAX_SESSION_DIAGNOSTICS) session.diagnostics.shift()
 }
 
-function redactDiagnosticText(text: string, upstreamUrl: URL, maxLength = 8000): string {
+function redactDiagnosticText(
+  text: string,
+  upstreamUrl: URL,
+  maxLength = 8000,
+  requestHeaders: ProviderPlaybackHeaders = {},
+): string {
   const sourceUrl = new URL(upstreamUrl)
   sourceUrl.search = ''
   const sourcePrefix = `${sourceUrl.origin}${sourceUrl.pathname}`
   let redacted = text.split(sourcePrefix).join(`${sourceUrl.origin}/[redacted-stream-path]`)
+  redacted = redactPlaybackHeaderValues(redacted, requestHeaders)
   redacted = redacted.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
     try {
       const url = new URL(match)
@@ -206,6 +230,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     '-stats_period', '5', '-progress', 'pipe:2',
     ...(session.startOffsetSeconds > 0 ? ['-ss', String(session.startOffsetSeconds)] : []),
     '-fflags', '+genpts+discardcorrupt',
+    ...ffmpegHttpInputOptions(session.requestHeaders),
     '-i', session.upstreamUrl.href,
     '-map', '0:v:0?', ...audioMap,
     ...codecArguments,
@@ -246,7 +271,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
         responseIndex: httpResponseCount,
         requestMethod: pendingHttpResponse.requestMethod,
         status: pendingHttpResponse.status,
-        statusText: redactDiagnosticText(pendingHttpResponse.statusText, session.upstreamUrl, 200),
+        statusText: redactDiagnosticText(pendingHttpResponse.statusText, session.upstreamUrl, 200, session.requestHeaders),
         requestElapsedMs: pendingHttpResponse.requestElapsedMs,
         safeHeaders: JSON.stringify(pendingHttpResponse.headers),
       })
@@ -254,7 +279,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     pendingHttpResponse = null
   }
   const appendDiagnosticLine = (line: string): void => {
-    const text = `${redactDiagnosticText(line, session.upstreamUrl)}\n`
+    const text = `${redactDiagnosticText(line, session.upstreamUrl, 8000, session.requestHeaders)}\n`
     stderrLength += text.length
     stderrHead = (stderrHead + text).slice(0, 8 * 1024)
     stderrTail = (stderrTail + text).slice(-MAX_TRANSCODE_DIAGNOSTIC_TEXT)
@@ -295,7 +320,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
     if (headerMatch) {
       pendingHttpResponse.hasHeaders = true
       const name = headerMatch[1].toLowerCase()
-      const value = redactDiagnosticText(headerMatch[2].replace(/['"]\s*$/, ''), session.upstreamUrl, 500)
+      const value = redactDiagnosticText(headerMatch[2].replace(/['"]\s*$/, ''), session.upstreamUrl, 500, session.requestHeaders)
       if (SAFE_HTTP_RESPONSE_HEADERS.has(name)) pendingHttpResponse.headers[name] = value
       return
     }
@@ -329,7 +354,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
         outputBytes,
         outputBytesPerSecond,
         ...getTranscodeResourceDetails(),
-        ffmpegLogTail: redactDiagnosticText(stderrTail.slice(-2000), session.upstreamUrl, 2000),
+        ffmpegLogTail: redactDiagnosticText(stderrTail.slice(-2000), session.upstreamUrl, 2000, session.requestHeaders),
       })
     }
   })
@@ -386,7 +411,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
       outputMuxFailed,
       ...transcodeProgress,
       ...getTranscodeResourceDetails(),
-      stderr: redactDiagnosticText(stderr, session.upstreamUrl, MAX_REDACTED_TRANSCODE_LOG_LENGTH),
+      stderr: redactDiagnosticText(stderr, session.upstreamUrl, MAX_REDACTED_TRANSCODE_LOG_LENGTH, session.requestHeaders),
     })
     if (session.transcoder === transcoder) session.transcoder = undefined
   })
@@ -406,7 +431,7 @@ async function startTranscode(session: StreamSession): Promise<Response> {
       outputBytes,
       ...transcodeProgress,
       ...getTranscodeResourceDetails(),
-      stderr: redactDiagnosticText(`${stderrTail}\n${stderrPending}`, session.upstreamUrl, MAX_REDACTED_TRANSCODE_LOG_LENGTH),
+      stderr: redactDiagnosticText(`${stderrTail}\n${stderrPending}`, session.upstreamUrl, MAX_REDACTED_TRANSCODE_LOG_LENGTH, session.requestHeaders),
     })
     if (!processStarted) {
       resolveStartup(false)
@@ -433,13 +458,17 @@ async function startTranscode(session: StreamSession): Promise<Response> {
   return new Response(measuredBody, { headers })
 }
 
-function discoverTracks(url: URL, activeProcesses?: Set<ChildProcess>): Promise<{ tracks: PlaybackTrack[]; mediaDetails?: PlaybackMediaDetails; error?: string }> {
+function discoverTracks(
+  url: URL,
+  requestHeaders: ProviderPlaybackHeaders = {},
+  activeProcesses?: Set<ChildProcess>,
+): Promise<{ tracks: PlaybackTrack[]; mediaDetails?: PlaybackMediaDetails; error?: string }> {
   const executable = resolveFfmpegPath()
   if (!executable) return Promise.resolve({ tracks: [], error: 'Track discovery is unavailable because FFmpeg could not be found.' })
 
   return new Promise((resolve) => {
     const child = spawn(executable, [
-      '-hide_banner', '-nostdin', '-i', url.href, '-t', '0', '-f', 'null', '-',
+      '-hide_banner', '-nostdin', ...ffmpegHttpInputOptions(requestHeaders), '-i', url.href, '-t', '0', '-f', 'null', '-',
     ], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
     activeProcesses?.add(child)
     let stderr = ''
@@ -517,6 +546,7 @@ export function registerPlaybackProtocol(): void {
         return await startTranscode(session)
       }
       const headers = new Headers()
+      providerRequestHeaders(session.requestHeaders).forEach((value, name) => headers.set(name, value))
       const range = request.headers.get('range')
       if (range) headers.set('Range', range)
       const requestStartedAt = Date.now()
@@ -640,7 +670,7 @@ export async function openPlayback(input: unknown): Promise<PlaybackSession> {
     upstreamUrl = new URL(`${streamPathPrefix}${request.id}.${extension}`, server.origin)
   }
   const selectedAudioTrackDiscovery = request.audioTrackIndex !== undefined
-    ? await discoverTracks(upstreamUrl)
+    ? await discoverTracks(upstreamUrl, getPlaybackHeaders(credentials))
     : null
   if (selectedAudioTrackDiscovery?.error) throw new Error(selectedAudioTrackDiscovery.error)
   if (request.audioTrackIndex !== undefined
@@ -650,6 +680,7 @@ export async function openPlayback(input: unknown): Promise<PlaybackSession> {
   const token = randomBytes(24).toString('hex')
   sessions.set(token, {
     upstreamUrl,
+    requestHeaders: getPlaybackHeaders(credentials),
     kind: request.kind,
     extension,
     createdAt: Date.now(),
@@ -670,6 +701,9 @@ export async function openPlayback(input: unknown): Promise<PlaybackSession> {
     transcodeMode,
     startOffsetSeconds,
     requestedAudioTrack: request.audioTrackIndex ?? null,
+    hasCustomUserAgent: Boolean(session.requestHeaders.userAgent),
+    hasCustomReferer: Boolean(session.requestHeaders.referer),
+    hasCustomOrigin: Boolean(session.requestHeaders.origin),
   })
 
   return {
@@ -691,7 +725,7 @@ export async function loadPlaybackTracks(token: string): Promise<{ tracks: Playb
       ...(session.trackDiscoveryError ? { error: session.trackDiscoveryError } : {}),
     }
   }
-  const result = await discoverTracks(session.upstreamUrl, session.auxiliaryProcesses)
+  const result = await discoverTracks(session.upstreamUrl, session.requestHeaders, session.auxiliaryProcesses)
   if (!sessions.has(token)) throw new Error('Playback session expired while discovering tracks.')
   session.tracks = result.tracks
   session.trackDiscoveryError = result.error
@@ -730,6 +764,7 @@ export async function loadPlaybackSubtitle(token: string, trackIndex: number, st
     const child = spawn(executable, [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
       '-ss', String(logicalOffset),
+      ...ffmpegHttpInputOptions(session.requestHeaders),
       '-i', session.upstreamUrl.href,
       '-t', String(subtitleWindowSeconds), '-map', `0:${trackIndex}`,
       '-c:s', 'webvtt', '-output_ts_offset', String(logicalOffset), '-f', 'webvtt', 'pipe:1',

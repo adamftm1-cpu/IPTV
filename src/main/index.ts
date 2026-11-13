@@ -2,7 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain } from 'electron'
 import { writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { connectProvider, disconnectProvider, getProviderStatus, loadStartupCatalog, loadVodInfo } from './provider'
+import { connectProvider, disconnectProvider, getProviderStatus, loadStartupCatalog, loadVodInfo, updateProviderPlaybackHeaders } from './provider'
 import { closePlayback, getPlaybackDiagnostics, loadChannelArchiveEpg, loadChannelEpg, loadPlaybackSubtitle, loadPlaybackTracks, loadSeriesEpisodes, openPlayback, registerPlaybackProtocol } from './playback'
 
 const currentDirectory = dirname(fileURLToPath(import.meta.url))
@@ -62,6 +62,7 @@ app.whenReady().then(() => {
   registerPlaybackProtocol()
   ipcMain.handle('provider:connect', (_event, credentials: unknown) => connectProvider(credentials))
   ipcMain.handle('provider:status', () => getProviderStatus())
+  ipcMain.handle('provider:playback-headers:update', (_event, headers: unknown) => updateProviderPlaybackHeaders(headers))
   ipcMain.handle('provider:disconnect', () => disconnectProvider())
   ipcMain.handle('provider:startup-catalog', (event) => loadStartupCatalog((progress) => {
     if (!event.sender.isDestroyed()) event.sender.send('provider:load-progress', progress)
