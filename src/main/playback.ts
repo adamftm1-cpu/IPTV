@@ -232,6 +232,7 @@ async function startTranscode(session: StreamSession, requestSignal: AbortSignal
     ...(session.startOffsetSeconds > 0 ? ['-ss', String(session.startOffsetSeconds)] : []),
     '-fflags', '+genpts+discardcorrupt',
     ...ffmpegHttpInputOptions(session.requestHeaders),
+    '-re',
     '-i', session.upstreamUrl.href,
     '-map', '0:v:0?', ...audioMap,
     ...codecArguments,
